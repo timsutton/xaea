@@ -32,12 +32,12 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@34e1d2f3865e076b5708fb8506d98388b06c13ca # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Download fixture
-        uses: actions/cache@55cc83454a0a13bac147d80daf62de484c01a2c3 # v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: fixture
         with:
           path: fixture-cache
@@ -71,10 +71,10 @@ jobs:
           echo "path=$FIXTURE" >> "$GITHUB_OUTPUT"
 
       - name: Build release
-        uses: dtolnay/rust-toolchain@e08b8fd978020cca660293314ef8e45f700d28a5 # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@f68edc8c45aa73aa9b7130819043037834df786c # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo build --release
         run: cargo build --release --locked --target aarch64-apple-darwin
 
