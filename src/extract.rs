@@ -68,10 +68,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
-use writer::{Load, Work, Writer};
+use writer::{Load, PaddedAtomicU64, Work, Writer};
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -285,7 +285,7 @@ fn extract_body(
         .map(|_| sync_channel::<Work>(prof::depth("XAEA_WQ", 32)))
         .unzip();
     let load: Option<Load> = (compress || std::env::var_os("XAEA_BALANCE").is_some())
-        .then(|| (0..nw).map(|_| AtomicU64::new(0)).collect());
+        .then(|| (0..nw).map(|_| PaddedAtomicU64::new(0)).collect());
     let writers: Vec<_> = wrx
         .into_iter()
         .enumerate()

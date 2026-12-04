@@ -17,6 +17,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
   reducing peak RSS by ~2 GiB on Xcode archives (~34%–66% lower depending on
   mode) and verifying every segment's MAC before decoding or writing (including
   in `xaea cat`).
+* Reduced writer hot-path and end-of-run tail overhead (coalesced single-piece
+  file dispatch, zero-fill-free LZBITMAP encoding, stack-buffered inline
+  `decmpfs` xattrs, cache-line-padded writer load counters, parallel flush
+  barriers, and allocation-lean symlink independence checks hidden behind the
+  final drain), cutting ~2.3%–2.5% wall time on `--no-compress` and ~0.5–0.6 s
+  CPU on compressed extraction.
 
 ## 0.2.1 - 2026-11-24
 

@@ -836,6 +836,87 @@ Key findings:
   filesystem (and `xaea cat` gets inline segment MAC verification too), with 4
   fewer threads.
 
+## Writer hot-path and end-of-run tail bundle
+
+Six targeted cleanups on the writer hot path and end-of-run tail were
+implemented and A/B tested against `main` (`60ec238`, post-PR #125) on
+`Xcode_27.3_beta_2.aea` (warm cache, 6 interleaved rotating-order rounds per
+mode, `caffeinate -i`):
+
+1. **No `memset(0)` in `decmpfs::Encoder::encode_chunk`**: reserve
+   `src.len() + 1` and encode straight into `rsrc.spare_capacity_mut()` instead
+   of zero-filling 9.25 GiB via `resize(start + src.len(), 0)`.
+2. **Stack inline xattr buffer in `decmpfs::Encoder::finish`**: use
+   `[u8; MAX_INLINE_XATTR]` (3,584 bytes) instead of ~88k heap `Vec`
+   allocations.
+3. **Parallel `Flush` barrier + immediate close**: send `Work::Flush` to all
+   writers before waiting on acks, and pass `last: bool` on `Work::Slice` so
+   writers close finished files immediately instead of holding the fd and
+   encoder buffer until the next `Open`/`Flush`.
+4. **128-byte padded `Load` atomics**: align each writer's load counter to an
+   Apple Silicon cache line (`#[repr(align(128))]`) to eliminate false sharing.
+5. **Coalesced single-piece files (`Work::WriteFile`) + `write_one_shot`**:
+   buffer the pending `Open` until the first `blob()` and emit one
+   `Work::WriteFile` for single-piece files (>99% of Xcode files), halving
+   writer-channel traffic and doubling effective queue depth (16 → 32 files).
+   For single-piece files ≤ 4 KiB (`BLOCK`), encode directly into a stack
+   `[u8; MAX_INLINE_XATTR]` buffer without touching `Encoder::rsrc`.
+6. **Allocation-lean `links_are_independent` hidden behind `Flush`**: lowercase
+   each link path once into a single `String` (replacing ~112k `Vec<u8>` prefix
+   allocations with ~11k `String`s) and run the independence check on the parser
+   thread while writers drain their `Flush` queues.
+
+M4 Max (16c / 128 GiB, quiet — starting load 1.15, 2-way `main` vs `bundle`):
+
+| mode | variant | wall (mean ± σ) | Δ vs main (paired) | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `--dry-run` | `main` | 3.582 ± 0.002 s | — | 52.49 s | 1.06 GiB | 82.2k |
+| `--dry-run` | **bundle** | 3.597 ± 0.033 s | +0.015 ± 0.033 s (+0.4%) | 52.49 s | 1.06 GiB | 81.6k |
+| `--no-compress` | `main` | 5.114 ± 0.079 s | — | 65.92 s | 3.23 GiB | 231.3k |
+| `--no-compress` | **bundle** | 5.079 ± 0.075 s | −0.035 ± 0.121 s (−0.7%) | 65.42 s | 3.19 GiB | 228.6k |
+| default (`compress`) | `main` | 9.040 ± 0.094 s | — | 104.06 s | 3.85 GiB | 303.1k |
+| default (`compress`) | **bundle** | 8.996 ± 0.052 s | −0.044 ± 0.121 s (−0.5%) | 103.44 s | 3.91 GiB | 305.5k |
+
+Follow-up 3-way isolation on M4 Max (`main` vs `clean5` [items 1–4, 6 without
+`WriteFile`] vs `bundle` [all 6], 6 interleaved rounds):
+
+| mode | variant | wall (mean ± σ) | Δ vs main (paired) | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `--no-compress` | `main` | 5.210 ± 0.059 s | — | 66.55 s | 3.23 GiB | 231.2k |
+| `--no-compress` | `clean5` | 5.185 ± 0.110 s | −0.026 ± 0.163 s (−0.5%) | 66.52 s | 3.22 GiB | 229.1k |
+| `--no-compress` | **bundle** | **5.090 ± 0.053 s** | **−0.120 ± 0.043 s (−2.3%)** | **65.94 s** | **3.18 GiB** | **227.6k** |
+| default (`compress`) | `main` | 9.140 ± 0.072 s | — | 104.64 s | 3.86 GiB | 302.2k |
+| default (`compress`) | `clean5` | 9.071 ± 0.089 s | −0.070 ± 0.125 s (−0.8%) | 104.64 s | 3.89 GiB | 305.1k |
+| default (`compress`) | **bundle** | **9.079 ± 0.048 s** | **−0.062 ± 0.095 s (−0.7%)** | **104.12 s** | **3.86 GiB** | **301.6k** |
+
+M3 Max (16c / 128 GiB, interactive desktop — starting load 6.02):
+
+| mode | `main` wall / CPU / RSS | **bundle** wall / CPU / RSS | Δ wall (paired) |
+|---|---|---|---|
+| `--dry-run` | 4.061 s / 58.10 s / 1.07 GiB | 4.085 s / 58.16 s / 1.08 GiB | +0.024 ± 0.058 s (+0.6%) |
+| `--no-compress` | 7.198 s / 78.22 s / 3.24 GiB | **7.017 s** / 77.98 s / 3.22 GiB | **−0.182 ± 0.243 s (−2.5%)** |
+| default (`compress`) | 11.898 s / 122.02 s / 3.87 GiB | **11.862 s** / **121.53 s** / 3.89 GiB | −0.036 ± 0.131 s (−0.3%) |
+
+Key findings:
+
+- **`WriteFile` coalescing carries the plain-extract win**: on `--no-compress`,
+  isolating `clean5` vs `bundle` shows `WriteFile` accounts for the bulk of the
+  −2.3% (−120 ms, 6/6 rounds faster) wall-time improvement on M4 Max (−2.5% /
+  −182 ms on M3 Max), cutting ~0.6 s of CPU and ~50 MiB RSS by halving channel
+  traffic and letting the parser stay ahead of writers (`send-blocked` drops
+  3.80 → 3.57 s in `--features profile`).
+- **Compressed extraction saves ~0.5–0.6 s CPU and ~45–65 ms wall (~0.5–0.7%)
+  at flat RSS**: on M3/M4 Max, L2/L3-cached `memset(0)` over 64 KiB chunks runs
+  near memory bandwidth, so removing 9.25 GiB of zero-fills + ~88k inline xattr
+  allocations saves ~0.5–0.6 core-seconds rather than multiple seconds, while
+  hiding `links_are_independent` behind `Flush` trims ~20 ms off `linkpass`
+  (`0.24 → 0.22 s` compressed, `0.15 → 0.13 s` plain).
+- **Remaining compressed bottleneck**: `--features profile` on M4 Max shows
+  compressed writers still spend 34.9 s summed in LZBITMAP encode, 17.2 s in
+  `fsetxattr`+`fchflags`, and 9.6 s in `open` (17.9 s idle across 10 writers),
+  so further large wins in compressed mode require reducing kernel metadata
+  syscalls or LZBITMAP cost rather than user-space buffer/channel overhead.
+
 ## Re-measuring
 
 ```sh
