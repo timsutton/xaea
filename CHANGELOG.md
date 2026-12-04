@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 * Releases publish signed SLSA build provenance for the archives, checksums file
   and binaries; check one with `gh attestation verify <file> --repo timsutton/xaea`.
 
+### Changed
+
+* Segment HMAC-SHA256 verification now runs inline inside the decoder threads
+  using a reusable read buffer instead of a separate full-file mmap pass,
+  reducing peak RSS by ~2 GiB on Xcode archives (~34%–66% lower depending on
+  mode) and verifying every segment's MAC before decoding or writing (including
+  in `xaea cat`).
+
 ## 0.2.1 - 2026-11-24
 
 ### Added

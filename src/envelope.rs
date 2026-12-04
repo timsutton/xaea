@@ -455,8 +455,8 @@ impl<'a> Envelope<'a> {
     }
 
     /// Root + cluster header MACs only — microseconds, no segment pass.
-    /// Extraction runs these synchronously and folds the segment pass into
-    /// the decode pipeline via [`Self::verify_segment_macs_with`].
+    /// Extraction runs these synchronously and verifies each segment's MAC
+    /// inline in the decoder threads (avoiding a second full-file read).
     pub fn verify_header_macs(&self, main: &Key) -> HeaderMacs {
         let root_key = kdf::root_header_key(main);
         let first_chmac = mac_at(self.file, self.chmac_off);
@@ -500,17 +500,13 @@ impl<'a> Envelope<'a> {
 
     /// Segment MACs (profile 0): mac(segment_key(cluster-local index),
     /// stored segment bytes, empty salt). A full HMAC pass over the
-    /// compressed data, run in parallel chunks; during extraction it runs
-    /// concurrently with decoding (cheap on memory bandwidth, mostly not on
-    /// the critical path).
+    /// compressed data, run in parallel chunks (used by `inspect --verify`).
     pub fn verify_segment_macs(&self, main: &Key) -> Vec<u32> {
         let nthreads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         self.verify_segment_macs_with(main, nthreads)
     }
 
-    /// Segment-MAC pass with an explicit thread count (extraction uses a
-    /// small one so it hides under the decode pipeline instead of racing
-    /// the decoders for cores).
+    /// Segment-MAC pass with an explicit thread count.
     pub fn verify_segment_macs_with(&self, main: &Key, nthreads: usize) -> Vec<u32> {
         let ckeys: Vec<Key> = (0..self.clusters.len() as u32)
             .map(|i| kdf::cluster_key(main, i))

@@ -1,18 +1,14 @@
-//! Decoder threads' work: read one segment and decode it.
+//! Decoder threads' work: read one segment, verify its MAC, decode it, and
+//! verify its decoded SHA-256 checksum.
 
 use crate::envelope::Segment;
+use crate::kdf::{self, Key};
 use crate::prof::{self, C};
 use crate::xz::{self, SegBuf, XzDecoder};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-
-fn read_pread(f: &File, off: u64, len: usize) -> Result<Vec<u8>> {
-    let mut v = vec![0u8; len];
-    read_pread_into(f, off, &mut v)?;
-    Ok(v)
-}
 
 fn read_pread_into(f: &File, off: u64, buf: &mut [u8]) -> Result<()> {
     let mut done = 0usize;
@@ -30,16 +26,27 @@ pub(crate) struct SegInfo {
     off: u64,
     comp: u32,
     orig: u32,
+    cluster: u32,
+    local: u32,
+    /// Expected HMAC-SHA256 of the stored segment bytes, when verifying.
+    mac: Option<[u8; 32]>,
     /// The SHA-256 to check the decoded bytes against, when verifying.
     cksum: Option<[u8; 32]>,
 }
 
 impl SegInfo {
-    pub(crate) fn new(seg: &Segment, verify: bool) -> Self {
+    pub(crate) fn new(seg: &Segment, spc: u32, verify: bool) -> Self {
         SegInfo {
             off: seg.data_off as u64,
             comp: seg.comp,
             orig: seg.orig,
+            cluster: seg.cluster,
+            local: seg.index - seg.cluster * spc,
+            mac: verify.then(|| {
+                seg.mac
+                    .try_into()
+                    .expect("segment MAC is 32 bytes (validated by Envelope::parse)")
+            }),
             cksum: if verify {
                 seg.cksum.try_into().ok()
             } else {
@@ -49,15 +56,29 @@ impl SegInfo {
     }
 }
 
-/// Decode one segment (pread stored bytes; LZMA-decode to `orig`) and, when
-/// it carries a checksum, check the SHA-256 of the *decoded* bytes (the AEA
-/// checksum covers decompressed data — erratum 3). SHA-256 runs while the
-/// other decoders are busy; it is cheap next to LZMA.
+fn verify_mac(data: &[u8], sg: &SegInfo, ckeys: Option<&[Key]>, index: usize) -> Result<()> {
+    if let (Some(want), Some(ckeys)) = (sg.mac, ckeys) {
+        let segkey = kdf::segment_key(&ckeys[sg.cluster as usize], sg.local);
+        let got = prof::time(C::DMac, || kdf::mac(&segkey, data, b""));
+        ensure!(
+            got == want,
+            "segment MAC mismatch for segment {index} (corrupt or tampered archive)"
+        );
+    }
+    Ok(())
+}
+
+/// Decode one segment (pread stored bytes into a reusable per-thread scratch
+/// buffer, verify its HMAC-SHA256 inline, LZMA-decode to `orig`) and, when
+/// verifying, check the SHA-256 of the *decoded* bytes (the AEA checksum
+/// covers decompressed data — erratum 3).
 pub(crate) fn decode_segment(
     fh: &File,
     sg: &SegInfo,
     index: usize,
     dec: XzDecoder,
+    ckeys: Option<&[Key]>,
+    scratch: &mut Vec<u8>,
 ) -> Result<SegBuf> {
     // Both arms produce the shared segment buffer directly (no Vec -> Arc
     // copy; see xz::segbuf_filled).
@@ -70,14 +91,22 @@ pub(crate) fn decode_segment(
                 std::ptr::write_bytes(dst, 0, len);
                 std::slice::from_raw_parts_mut(dst, len)
             };
-            read_pread_into(fh, sg.off, s)
+            prof::time(C::DPread, || read_pread_into(fh, sg.off, s))
         };
         // SAFETY: `fill` initialized all `len` bytes (zeroed, then read).
-        unsafe { xz::segbuf_filled(len, fill)? }
+        let buf = unsafe { xz::segbuf_filled(len, fill)? };
+        verify_mac(&buf[..], sg, ckeys, index)?;
+        buf
     } else {
-        let raw = prof::time(C::DPread, || read_pread(fh, sg.off, sg.comp as usize))?;
+        let comp = sg.comp as usize;
+        if scratch.len() < comp {
+            scratch.resize(comp, 0);
+        }
+        let raw = &mut scratch[..comp];
+        prof::time(C::DPread, || read_pread_into(fh, sg.off, raw))?;
+        verify_mac(raw, sg, ckeys, index)?;
         prof::time(C::DDecode, || {
-            xz::decode(&raw, sg.orig as usize, dec, sg.cksum.is_some())
+            xz::decode(raw, sg.orig as usize, dec, sg.cksum.is_some())
         })?
     };
     if let Some(want) = sg.cksum {

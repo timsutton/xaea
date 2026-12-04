@@ -8,6 +8,7 @@ use crate::exit::{Exit, WithExit, bail_exit};
 use crate::extract::decode::{SegInfo, decode_segment};
 use crate::extract::paths::sanitize;
 use crate::extract::verify_upfront;
+use crate::kdf::{self, Key};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::fs::File;
@@ -42,7 +43,7 @@ pub fn run(args: &CatArgs) -> Result<()> {
 /// Run the decode/parse/print pipeline. Everything in here is treated as
 /// an extraction-domain failure by the caller.
 fn pipeline(env: &Envelope, src: &Path, want: &Path, args: &CatArgs) -> Result<()> {
-    if !args.no_verify {
+    let main = if !args.no_verify {
         // Enforce the same up-front authenticity gates as extract: signature
         // and chain policy, then the root/cluster header MACs. Cheap
         // relative to decoding.
@@ -52,9 +53,16 @@ fn pipeline(env: &Envelope, src: &Path, want: &Path, args: &CatArgs) -> Result<(
              declares {} — use --no-verify to print anyway",
             env.root.checksum
         );
-        let _main = verify_upfront(env)?;
-    }
-    stream_member(env, src, want, args)
+        Some(verify_upfront(env)?)
+    } else {
+        None
+    };
+    let ckeys: Option<Arc<[Key]>> = main.map(|k| {
+        (0..env.clusters.len() as u32)
+            .map(|i| kdf::cluster_key(&k, i))
+            .collect()
+    });
+    stream_member(env, src, want, args, ckeys.as_ref())
 }
 
 /// Stream the requested member from the payload to stdout, then stop.
@@ -63,10 +71,17 @@ fn pipeline(env: &Envelope, src: &Path, want: &Path, args: &CatArgs) -> Result<(
 /// payload order and feeds the AA01 record parser. Non-matching blobs are
 /// dropped as they arrive, so the memory footprint stays small; decoding
 /// stops as soon as the target's last byte is out.
-fn stream_member(env: &Envelope, src: &Path, want: &Path, args: &CatArgs) -> Result<()> {
+fn stream_member(
+    env: &Envelope,
+    src: &Path,
+    want: &Path,
+    args: &CatArgs,
+    ckeys: Option<&Arc<[Key]>>,
+) -> Result<()> {
+    let spc = env.root.segments_per_cluster;
     let segs: Arc<[SegInfo]> = env
         .segments()
-        .map(|s| SegInfo::new(&s, !args.no_verify))
+        .map(|s| SegInfo::new(&s, spc, !args.no_verify))
         .collect();
     let nseg = segs.len();
     let fh = Arc::new(File::open(src).with_context(|| format!("open {}", src.display()))?);
@@ -84,15 +99,22 @@ fn stream_member(env: &Envelope, src: &Path, want: &Path, args: &CatArgs) -> Res
     let decoder = args.decoder;
     let mut workers = Vec::new();
     for _ in 0..decoders {
-        let (next, fh, segs, dtx) = (next.clone(), fh.clone(), segs.clone(), dtx.clone());
+        let (next, fh, segs, ckeys, dtx) = (
+            next.clone(),
+            fh.clone(),
+            segs.clone(),
+            ckeys.cloned(),
+            dtx.clone(),
+        );
         workers.push(thread::spawn(move || {
+            let mut scratch = Vec::new();
             loop {
                 let i = next.fetch_add(1, Relaxed);
                 if i >= nseg {
                     break;
                 }
                 let sg = &segs[i];
-                let r = decode_segment(&fh, sg, i, decoder)
+                let r = decode_segment(&fh, sg, i, decoder, ckeys.as_deref(), &mut scratch)
                     .map(|b| (i, b))
                     .with_context(|| format!("decode segment {i}"));
                 if dtx.send(r).is_err() {

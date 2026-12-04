@@ -13,6 +13,8 @@
 pub enum C {
     /// Decoder: `pread` of the compressed segment.
     DPread,
+    /// Decoder: HMAC-SHA256 of the stored segment bytes.
+    DMac,
     /// Decoder: LZMA decode.
     DDecode,
     /// Decoder: SHA-256 of the decoded segment.
@@ -102,9 +104,10 @@ mod on {
     pub fn report() {
         use C::*;
         eprintln!(
-            "[prof] decoders (s, summed over threads): pread {:.2}  lzma {:.2}  sha256 {:.2}  \
+            "[prof] decoders (s, summed over threads): pread {:.2}  mac {:.2}  lzma {:.2}  sha256 {:.2}  \
              send-blocked {:.2}  segs {}",
             secs(DPread),
+            secs(DMac),
             secs(DDecode),
             secs(DSha),
             secs(DSend),

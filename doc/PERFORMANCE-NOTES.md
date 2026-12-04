@@ -777,6 +777,65 @@ summed thread-seconds, not wall: with 6–10 writers there is more than a
 fifth of slack, and the only routings that capture the savings spend
 more than they are worth in lost parallelism.
 
+## Inline segment MACs and eliminating the double-read
+
+Previously, `extract` verified per-segment HMAC-SHA256s in a separate 4-thread
+pool (`verify_segment_macs_with`) reading the full 2.03 GiB archive through the
+`mmap`, while the decoder threads separately re-read all 2.03 GiB via `pread`
+into fresh per-segment `Vec<u8>` allocations.
+
+Two inline-MAC approaches were A/B tested against `main` (`08e9bd3`) on
+`Xcode_27.3_beta_2.aea` (warm cache, 6 interleaved rotating-order rounds per
+mode, `caffeinate -i`):
+
+- **Option A (adopted — reusable `pread` scratch + inline MAC):** each decoder
+  thread reuses one `Vec<u8>` scratch buffer for `pread`, verifies the segment's
+  HMAC-SHA256 inline right before `xz::decode` (and on uncompressed `comp == orig`
+  segments right after `read_pread_into`), and removes the 4-thread `segmac`
+  pool so the 2.03 GiB `mmap` is never faulted in during `extract`.
+- **Option B (rejected — direct `mmap` slice + inline MAC):** pass `sg.data`
+  directly from `env.file` to scoped decoder threads and drop `pread`, verifying
+  the segment MAC inline before `xz::decode`.
+
+M4 Max (16c / 128 GiB, quiet — starting load 1.47):
+
+| mode | variant | wall (mean ± σ) | Δ vs main (paired) | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `--dry-run` | `main` | 3.577 ± 0.005 s | — | 52.81 s | 3.18 GiB | 209k |
+| `--dry-run` | **Option A** | 3.597 ± 0.041 s (3.580 s r2–6) | +0.020 ± 0.017 s | 52.49 s | **1.07 GiB** (−66%) | **82k** (−61%) |
+| `--dry-run` | Option B | 3.596 ± 0.038 s (3.581 s r2–6) | +0.019 ± 0.015 s | 52.43 s | 2.86 GiB (−10%) | 188k (−10%) |
+| `--no-compress` | `main` | 5.083 ± 0.470 s (4.891 s r2–6) | — | 65.08 s | 5.08 GiB | 338k |
+| `--no-compress` | **Option A** | 4.925 ± 0.037 s (4.914 s r2–6) | −0.158 ± 0.181 s | 64.64 s | **2.99 GiB** (−41%) | **215k** (−37%) |
+| `--no-compress` | Option B | 4.908 ± 0.033 s (4.908 s r2–6) | −0.175 ± 0.193 s | 64.51 s | 4.06 GiB (−20%) | 328k (−3%) |
+| default (`compress`) | `main` | 8.846 ± 0.068 s | — | 102.97 s | 5.85 GiB | 422k |
+| default (`compress`) | **Option A** | 8.914 ± 0.075 s | +0.068 ± 0.036 s (+0.8%) | 102.97 s | **3.85 GiB** (−34%) | **302k** (−29%) |
+| default (`compress`) | Option B | 8.894 ± 0.072 s | +0.047 ± 0.012 s (+0.5%) | 102.92 s | 5.63 GiB (−4%) | 405k (−4%) |
+
+M3 Max (16c / 128 GiB, interactive desktop — starting load 6.50):
+
+| mode | `main` wall / RSS | **Option A** wall / RSS | Option B wall / RSS |
+|---|---|---|---|
+| `--dry-run` | 4.366 s / 3.12 GiB | **4.280 s** (−2.0%) / **1.09 GiB** | 4.264 s (−2.4%) / 2.90 GiB |
+| `--no-compress` | 7.451 s / 5.37 GiB | **7.123 s** (−4.4%) / **3.22 GiB** | 7.357 s (−1.3%) / 4.26 GiB |
+| default (`compress`) | 11.660 s / 5.83 GiB | **11.586 s** (−0.6%) / **3.85 GiB** | 11.649 s (−0.1%) / 5.65 GiB |
+
+Key findings:
+
+- **Wall time is neutral on a quiet 128 GiB machine** (within <1%). On `main`,
+  hardware-accelerated HMAC-SHA256 over 2.03 GiB costs only ~0.8 core-seconds
+  and finished during the I/O-bound opening second, so removing the double-read
+  saves ~0.3–0.5 core-seconds of CPU without moving the wall-clock needle on a
+  memory-rich host.
+- **Peak RSS drops by ~2.0–2.1 GiB across every mode with Option A** (−66%
+  dry-run, −41% plain, −34% compressed), and minor page faults drop by
+  ~120k–128k because the 2.03 GiB `mmap` is never faulted into the process's
+  resident set. Option B still faults in the entire 2.03 GiB mapping and gives
+  up almost all of that RSS win for no wall-clock gain.
+- **Verification is strictly stronger**: every segment's MAC is now verified
+  before `xz::decode` sees its bytes and before any byte reaches the parser or
+  filesystem (and `xaea cat` gets inline segment MAC verification too), with 4
+  fewer threads.
+
 ## Re-measuring
 
 ```sh

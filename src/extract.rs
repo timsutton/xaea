@@ -31,11 +31,10 @@
 //!
 //! With `--verify` (the default) extraction refuses archives whose root/
 //! cluster/segment MACs, content signature, certificate chain policy, or
-//! per-segment SHA-256 checksums fail; checksums are checked inline in the
-//! decoder threads (SHA-256 is cheap next to LZMA) so no segment reaches a
-//! writer before its own check, and the full-file segment-MAC pass runs
-//! concurrently with the pipeline, joined before the final pass.
-//! `--no-verify` skips all of it.
+//! per-segment SHA-256 checksums fail; both per-segment MACs (over the stored
+//! bytes, before decoding) and per-segment SHA-256 checksums (over the
+//! decoded bytes) run inline in the decoder threads so no unverified segment
+//! reaches the parser or filesystem. `--no-verify` skips all of it.
 //!
 //! Memory: decoded buffers are bounded by the decoder channel (≈2× the
 //! decoder count in flight); writer queues add at most writers × queue(32)
@@ -58,7 +57,7 @@ mod writer;
 use crate::aa::Stream;
 use crate::decmpfs;
 use crate::envelope::{Checksum, Envelope};
-use crate::kdf::Key;
+use crate::kdf::{self, Key};
 use crate::prof::{self, C, K};
 use crate::xz::XzDecoder;
 use anyhow::{Context, Result, ensure};
@@ -200,8 +199,8 @@ pub fn resolve_compress(out: &Path, want: Compress, dry: bool) -> Result<bool> {
 /// Enforce every structural guarantee that does not need a full file pass,
 /// before touching the filesystem (review #2): signature + chain policy,
 /// then the root/cluster header MACs — microseconds next to decoding.
-/// Returns the main key so the caller can run the expensive segment-MAC
-/// pass concurrently with the pipeline (joined before the final pass).
+/// Returns the main key so the caller can derive cluster/segment keys and
+/// verify each segment's MAC inline in the decoder threads.
 pub(crate) fn verify_upfront(env: &Envelope) -> Result<Key> {
     let chain = env
         .certificate_chain()
@@ -235,11 +234,10 @@ pub(crate) fn verify_upfront(env: &Envelope) -> Result<Key> {
 }
 
 pub fn extract(env: &Envelope, src: &Path, opts: &Opts) -> Result<Stats> {
-    // Cheap upfront checks (signature, chain policy, header MACs); the one
-    // full-file check — segment MACs over the compressed bytes — then runs
-    // concurrently with the pipeline instead of serializing ~1.5 s of HMAC
-    // in front of it, and is joined before the final pass. Per-segment
-    // checksums still gate every write inline in the decoder threads.
+    // Cheap upfront checks (signature, chain policy, header MACs); per-segment
+    // MACs (over stored bytes) and SHA-256 checksums (over decoded bytes) both
+    // run inline in the decoder threads so every segment is verified before
+    // its bytes reach the parser or filesystem.
     let main = if opts.verify {
         anyhow::ensure!(
             env.root.checksum == Checksum::Sha256,
@@ -251,33 +249,29 @@ pub fn extract(env: &Envelope, src: &Path, opts: &Opts) -> Result<Stats> {
     } else {
         None
     };
-    std::thread::scope(|scope| {
-        let segmac = main.map(|k| {
-            // Few threads on purpose: this path should hide underneath the
-            // decode pipeline, not compete with it for cores.
-            let n = std::thread::available_parallelism()
-                .map_or(2, |n| n.get().min(4))
-                .max(1);
-            scope.spawn(move || env.verify_segment_macs_with(&k, n))
-        });
-        extract_body(env, src, opts, segmac)
-    })
+    let ckeys: Option<Arc<[Key]>> = main.map(|k| {
+        (0..env.clusters.len() as u32)
+            .map(|i| kdf::cluster_key(&k, i))
+            .collect()
+    });
+    extract_body(env, src, opts, ckeys.as_ref())
 }
 
 fn extract_body(
     env: &Envelope,
     src: &Path,
     opts: &Opts,
-    segmac: Option<std::thread::ScopedJoinHandle<'_, Vec<u32>>>,
+    ckeys: Option<&Arc<[Key]>>,
 ) -> Result<Stats> {
     if !opts.dry {
         std::fs::create_dir_all(&opts.out)
             .with_context(|| format!("mkdir {}", opts.out.display()))?;
     }
     let compress = opts.compress && !opts.dry;
+    let spc = env.root.segments_per_cluster;
     let segs: Arc<[SegInfo]> = env
         .segments()
-        .map(|s| SegInfo::new(&s, opts.verify))
+        .map(|s| SegInfo::new(&s, spc, opts.verify))
         .collect();
     let nseg = segs.len();
     let fh = Arc::new(File::open(src).with_context(|| format!("open {}", src.display()))?);
@@ -311,15 +305,22 @@ fn extract_body(
     let next = Arc::new(AtomicUsize::new(0));
     let mut decoders = Vec::new();
     for _ in 0..nd {
-        let (next, fh, segs, dtx) = (next.clone(), fh.clone(), segs.clone(), dtx.clone());
+        let (next, fh, segs, ckeys, dtx) = (
+            next.clone(),
+            fh.clone(),
+            segs.clone(),
+            ckeys.cloned(),
+            dtx.clone(),
+        );
         decoders.push(thread::spawn(move || {
+            let mut scratch = Vec::new();
             loop {
                 let i = next.fetch_add(1, Relaxed);
                 if i >= nseg {
                     break;
                 }
                 let sg = &segs[i];
-                let r = decode_segment(&fh, sg, i, decoder)
+                let r = decode_segment(&fh, sg, i, decoder, ckeys.as_deref(), &mut scratch)
                     .map(|b| (i, b))
                     .with_context(|| format!("decode segment {i}"));
                 prof::count(K::Segs, 1);
@@ -360,20 +361,6 @@ fn extract_body(
     drop(stream);
     let parser_done = prog.started.elapsed().as_secs_f64();
     sink.close_cur()?;
-    // Join the concurrent segment-MAC pass: by now every blob byte on disk
-    // has also passed its inline checksum, but nothing symlink- or
-    // chmod-shaped should land in the tree of an archive whose compressed
-    // bytes fail their MACs.
-    let segmac_failed = match segmac {
-        Some(h) => h
-            .join()
-            .map_err(|_| anyhow::anyhow!("segment MAC thread panicked"))?,
-        None => Vec::new(),
-    };
-    ensure!(
-        segmac_failed.is_empty(),
-        "segment MAC failures: {segmac_failed:?}"
-    );
     // A failed send here means a writer already exited with its own error
     // (e.g. the link pass refusing a traversal), so hold it until the
     // writers are joined and report theirs first.
