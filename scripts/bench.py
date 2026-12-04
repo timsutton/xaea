@@ -41,13 +41,23 @@ def machine() -> str:
                 f"{int(sysctl('hw.memsize')) >> 30} GiB)")
     with open("/proc/cpuinfo") as f:
         model = next((l.split(":", 1)[1].strip() for l in f if l.startswith("model name")), "?")
-    return f"{model} ({os.cpu_count()} cpus)"
+    mem = ""
+    try:
+        with open("/proc/meminfo") as f:
+            kb = next(int(l.split()[1]) for l in f if l.startswith("MemTotal:"))
+        mem = f", {kb >> 20} GiB"
+    except (OSError, StopIteration, ValueError):
+        pass
+    return f"{model} ({os.cpu_count()} cpus{mem})"
 
 
 def revision() -> str:
+    if env_rev := os.environ.get("XAEA_BENCH_REV"):
+        return env_rev
     rev = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
     clean = subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--", "src", "Cargo.toml", "Cargo.lock"]
+        ["git", "diff", "--quiet", "HEAD", "--", "src", "Cargo.toml", "Cargo.lock"],
+        check=False,
     ).returncode == 0
     return rev if clean else rev + "+dirty"
 
@@ -67,6 +77,9 @@ def parse_args() -> argparse.Namespace:
                         "(default: one variant, \"default\", with no extra args)")
     p.add_argument("-b", dest="bin", type=Path,
                    help="xaea binary (default: build + use target/release/xaea)")
+    p.add_argument("-B", dest="variant_bins", action="append", default=[], metavar="NAME=PATH",
+                   help="per-variant binary override (repeatable); when given without "
+                        "positional VARIANTs, benchmarks each named binary with default args")
     p.add_argument("-o", dest="out", type=Path, default=ROOT / "target/bench-out",
                    help="scratch output dir, wiped before every run; must be on the "
                         "volume you want to measure (default: target/bench-out)")
@@ -81,7 +94,15 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_intermixed_args()
     if args.apple and args.dry:
         p.error("archiveutil has no dry-run mode; drop -d or -a")
-    args.variants = args.variants or ["default="]
+    parsed_vbins: dict[str, Path] = {}
+    for item in args.variant_bins:
+        if "=" not in item:
+            p.error(f"-B must be name=path, got '{item}'")
+        name, _, path = item.partition("=")
+        parsed_vbins[name] = Path(path).resolve()
+    args.variant_bins = parsed_vbins
+    if not args.variants:
+        args.variants = [f"{name}=" for name in parsed_vbins] if parsed_vbins else ["default="]
     for v in args.variants:
         if "=" not in v:
             p.error(f"variant must be name=args, got '{v}'")
@@ -135,7 +156,8 @@ def main() -> None:
     if args.apple and not os.access(ARCHIVEUTIL, os.X_OK):
         sys.exit(f"bench: -a needs {ARCHIVEUTIL} (macOS)")
     bin = args.bin
-    if bin is None:
+    need_default_bin = any(v.partition("=")[0] not in args.variant_bins for v in args.variants)
+    if bin is None and need_default_bin:
         subprocess.run(["cargo", "build", "--release", "--quiet"], check=True)
         bin = ROOT / "target/release/xaea"
 
@@ -143,7 +165,8 @@ def main() -> None:
     commands = []
     for v in args.variants:
         name, _, extra = v.partition("=")
-        cmd = [str(bin), "extract", str(args.archive), str(args.out),
+        vbin = args.variant_bins.get(name, bin)
+        cmd = [str(vbin), "extract", str(args.archive), str(args.out),
                *(["--dry-run"] if args.dry else []), *shlex.split(extra)]
         commands += ["-n", name, shlex.join(cmd)]
     # (wall time only?, hyperfine commands) per invocation. archiveutil gets its
@@ -165,7 +188,8 @@ def main() -> None:
     mode = "--dry-run" if args.dry else f"extract to {args.out}"
     print(f"mode:    {mode}, {args.warmup} warmup + {args.runs} runs/variant\n", flush=True)
 
-    inspect = subprocess.check_output([str(bin), "inspect", str(args.archive), "--json"])
+    inspect_bin = bin or next(iter(args.variant_bins.values()))
+    inspect = subprocess.check_output([str(inspect_bin), "inspect", str(args.archive), "--json"])
     stream_bytes = json.loads(inspect)["root"]["original_size"]
 
     results = []
@@ -178,7 +202,9 @@ def main() -> None:
                     ["hyperfine", "--style", "basic", "-N", "-w", str(args.warmup),
                      "-r", str(args.runs), "--prepare", prepare,
                      *(["--metrics", "time_wall_clock"] if wall_only else []),
-                     "--export-json", str(export), *cmds]).returncode
+                     "--export-json", str(export), *cmds],
+                    check=False,
+                ).returncode
                 if rc:
                     sys.exit(rc)
                 group = json.loads(export.read_text())["results"]
