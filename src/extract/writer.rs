@@ -36,15 +36,25 @@ pub(super) enum Work {
         off: u64,
         piece: Piece,
         prealloc: u64,
+        /// True on the final slice of the file so the writer closes it at once
+        /// instead of holding the fd and encoder buffer until the next Open/Flush.
+        last: bool,
+    },
+    /// Coalesced single-piece file (`Open` + `Slice` + close in one message).
+    WriteFile {
+        path: Box<Path>,
+        mode: u32,
+        piece: Piece,
+        prealloc: u64,
     },
     /// Drain barrier: acknowledge once everything queued before it has
     /// been executed (per-writer channels are FIFO).
     Flush(SyncSender<()>),
     /// Final pass, in stream order, single writer (see module docs). The
-    /// writer may fan the creations out to scoped helpers; the ordering
-    /// guarantee that matters is that the pass completes before the writer
-    /// takes the `DirModes` message queued behind it.
-    LinkPass(Vec<Link>),
+    /// writer may fan the creations out to scoped helpers when `independent`
+    /// is true; the ordering guarantee that matters is that the pass completes
+    /// before the writer takes the `DirModes` message queued behind it.
+    LinkPass(Vec<Link>, bool),
     /// Final pass: directory modes, applied after every object exists.
     DirModes(Vec<(Box<Path>, u32)>),
 }
@@ -98,8 +108,34 @@ fn preallocate(f: &File, size: u64) -> std::io::Result<()> {
     }
 }
 
+/// Cache-line-padded atomic counter so the parser and writers don't
+/// false-share a single 128-byte Apple Silicon cache line.
+#[repr(align(128))]
+pub(super) struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    pub(super) fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    #[inline]
+    pub(super) fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    pub(super) fn fetch_add(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
+
+    #[inline]
+    pub(super) fn fetch_sub(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.fetch_sub(val, order)
+    }
+}
+
 /// Subtracts a message's cost from its writer's [`Load`] when dropped.
-struct Credit<'a>(&'a AtomicU64, u64);
+struct Credit<'a>(&'a PaddedAtomicU64, u64);
 
 impl Drop for Credit<'_> {
     fn drop(&mut self) {
@@ -112,7 +148,7 @@ impl Drop for Credit<'_> {
 /// writer instead of round-robin, which matters when writers also compress:
 /// a writer encoding a large file would otherwise sit on a queue full of
 /// small files while the parser blocks on it and the other writers idle.
-pub(super) type Load = Arc<[AtomicU64]>;
+pub(super) type Load = Arc<[PaddedAtomicU64]>;
 /// What one open + close costs a writer, in bytes-of-work terms.
 const OPEN_COST: u64 = 32 << 10;
 
@@ -120,12 +156,13 @@ pub(super) fn work_cost(w: &Work) -> u64 {
     match w {
         Work::Open { .. } => OPEN_COST,
         Work::Slice { piece, .. } => piece.len() as u64,
+        Work::WriteFile { piece, .. } => OPEN_COST + piece.len() as u64,
         _ => 0,
     }
 }
 
 /// Least-loaded writer, scanning from `start` so ties rotate.
-pub(super) fn least_loaded(load: &[AtomicU64], start: usize) -> usize {
+pub(super) fn least_loaded(load: &[PaddedAtomicU64], start: usize) -> usize {
     let n = load.len();
     (0..n)
         .map(|k| (start + k) % n)
@@ -219,8 +256,8 @@ impl Writer {
                 let _ = ack.send(());
                 Ok(())
             }
-            Work::LinkPass(links) => prof::time(C::WLink, || {
-                link_pass(&self.root, &links, self.link_workers)
+            Work::LinkPass(links, independent) => prof::time(C::WLink, || {
+                link_pass(&self.root, &links, self.link_workers, independent)
             }),
             Work::DirModes(modes) => prof::time(C::WDirmode, || {
                 for (path, mode) in modes {
@@ -241,14 +278,19 @@ impl Writer {
                 off,
                 piece,
                 prealloc,
-            } => self.slice(seq, off, &piece, prealloc),
+                last,
+            } => self.slice(seq, off, &piece, prealloc, last),
+            Work::WriteFile {
+                path,
+                mode,
+                piece,
+                prealloc,
+            } => self.write_file(&path, mode, &piece, prealloc),
         }
     }
 
-    fn open(&mut self, seq: u64, path: &Path, mode: u32, size: u64) -> Result<()> {
-        self.close_file()?;
+    fn open_file(&self, full: &Path) -> Result<File> {
         prof::count(K::Opens, 1);
-        let full = self.root.join(path);
         let open = |p: &Path| {
             OpenOptions::new()
                 .write(true)
@@ -262,17 +304,35 @@ impl Writer {
         // writer that hasn't run it yet. An unconditional
         // create_dir_all here cost two syscalls per file — mkdir
         // (EEXIST) + stat — about 250k across an Xcode tree.
-        let f = match prof::time(C::WOpen, || open(&full)) {
+        match prof::time(C::WOpen, || open(full)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(p) = full.parent() {
                     prof::time(C::WMkp, || std::fs::create_dir_all(p))
                         .with_context(|| format!("mkdir -p {}", p.display()))?;
                 }
-                prof::time(C::WOpen, || open(&full))
+                prof::time(C::WOpen, || open(full))
             }
             r => r,
         }
-        .with_context(|| format!("create {}", full.display()))?;
+        .with_context(|| format!("create {}", full.display()))
+    }
+
+    fn pwrite_all(f: &File, mut b: &[u8], mut off: u64) -> Result<()> {
+        while !b.is_empty() {
+            let n = prof::time(C::WPwrite, || f.write_at(b, off)).context("pwrite")?;
+            prof::count(K::Pwrites, 1);
+            prof::count(K::PwriteBytes, n as u64);
+            ensure!(n > 0, "pwrite made no progress");
+            off += n as u64;
+            b = &b[n..];
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, seq: u64, path: &Path, mode: u32, size: u64) -> Result<()> {
+        self.close_file()?;
+        let full = self.root.join(path);
+        let f = self.open_file(&full)?;
         // Empty files stay plain, as Apple's extractor leaves them.
         let compressing = size > 0 && self.enc.is_some();
         // Skip fchmod when open(2) already produced the mode via the
@@ -283,6 +343,10 @@ impl Writer {
                 f.set_permissions(std::fs::Permissions::from_mode(mode))
             })
             .with_context(|| format!("fchmod {}", full.display()))?;
+        }
+        if size == 0 {
+            prof::time(C::WClose, || drop(f));
+            return Ok(());
         }
         if compressing && let Some(e) = self.enc.as_mut() {
             e.begin(size);
@@ -297,7 +361,52 @@ impl Writer {
         Ok(())
     }
 
-    fn slice(&mut self, seq: u64, mut off: u64, piece: &Piece, prealloc: u64) -> Result<()> {
+    fn write_file(&mut self, path: &Path, mode: u32, piece: &Piece, prealloc: u64) -> Result<()> {
+        self.close_file()?;
+        let full = self.root.join(path);
+        let f = self.open_file(&full)?;
+        let bytes = piece.bytes();
+        let chmod = (mode != self.file_default).then_some(mode);
+        if !bytes.is_empty()
+            && let Some(e) = self.enc.as_mut()
+        {
+            let outcome = e
+                .write_one_shot(&f, bytes)
+                .with_context(|| format!("store compressed {}", full.display()))?;
+            if outcome == decmpfs::Outcome::Refused {
+                self.refused += 1;
+            }
+            if let Some(mode) = chmod {
+                prof::time(C::WFchmod, || {
+                    f.set_permissions(std::fs::Permissions::from_mode(mode))
+                })
+                .with_context(|| format!("fchmod {}", full.display()))?;
+            }
+        } else {
+            if let Some(mode) = chmod {
+                prof::time(C::WFchmod, || {
+                    f.set_permissions(std::fs::Permissions::from_mode(mode))
+                })
+                .with_context(|| format!("fchmod {}", full.display()))?;
+            }
+            if prealloc > 0 {
+                // Allocation failure isn't fatal — writes still work.
+                let _ = preallocate(&f, prealloc);
+            }
+            Self::pwrite_all(&f, bytes, 0)?;
+        }
+        prof::time(C::WClose, || drop(f));
+        Ok(())
+    }
+
+    fn slice(
+        &mut self,
+        seq: u64,
+        off: u64,
+        piece: &Piece,
+        prealloc: u64,
+        last: bool,
+    ) -> Result<()> {
         let o = self.cur.as_mut().context("slice for file not opened")?;
         ensure!(
             o.seq == seq,
@@ -319,20 +428,15 @@ impl Writer {
                     .with_context(|| format!("write {}", o.path.display()))?;
                 o.compressing = false;
             }
-            return Ok(());
+        } else {
+            if prealloc > 0 {
+                // Allocation failure isn't fatal — writes still work.
+                let _ = preallocate(f, prealloc);
+            }
+            Self::pwrite_all(f, piece.bytes(), off)?;
         }
-        if prealloc > 0 {
-            // Allocation failure isn't fatal — writes still work.
-            let _ = preallocate(f, prealloc);
-        }
-        let mut b = piece.bytes();
-        while !b.is_empty() {
-            let n = prof::time(C::WPwrite, || f.write_at(b, off)).context("pwrite")?;
-            prof::count(K::Pwrites, 1);
-            prof::count(K::PwriteBytes, n as u64);
-            ensure!(n > 0, "pwrite made no progress");
-            off += n as u64;
-            b = &b[n..];
+        if last {
+            self.close_file()?;
         }
         Ok(())
     }

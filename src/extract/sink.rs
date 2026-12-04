@@ -1,6 +1,6 @@
 //! The parser's sink: turns AA01 records into writer work.
 
-use super::links::Link;
+use super::links::{LINK_PAR_MIN, Link, links_are_independent};
 use super::paths::{link_target, sanitize};
 use super::status::Progress;
 use super::writer::{Load, Work, least_loaded, work_cost};
@@ -16,8 +16,16 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Instant;
 
+/// Pending `Open` held back until the first `blob()` arrives: if that piece
+/// delivers the whole file (>99% of Xcode files), we coalesce into a single
+/// `Work::WriteFile` instead of sending `Open` + `Slice`.
+struct PendingOpen {
+    path: Box<Path>,
+    mode: u32,
+}
+
 /// Bookkeeping for the file record currently being streamed; the actual fd
-/// lives on its writer thread.
+/// lives on its writer thread (once opened).
 struct Cur {
     seq: u64,
     expect: u64,
@@ -25,6 +33,7 @@ struct Cur {
     path: Vec<u8>,
     writer: usize,
     prealloc: u64,
+    pending_open: Option<PendingOpen>,
 }
 
 pub(super) struct DispatchSink {
@@ -97,15 +106,22 @@ impl DispatchSink {
             return Ok(());
         }
         let t_flush = Instant::now();
+        let mut acks = Vec::with_capacity(self.txs.len());
         for w in 0..self.txs.len() {
             let (atx, arx) = sync_channel::<()>(1);
             self.send(w, Work::Flush(atx))?;
+            acks.push((w, arx));
+        }
+        // Run link-independence analysis while writers drain their queues.
+        let links = std::mem::take(&mut self.links);
+        let independent =
+            links.len() >= LINK_PAR_MIN && self.txs.len() > 1 && links_are_independent(&links);
+        for (w, arx) in acks {
             arx.recv()
                 .map_err(|_| anyhow::anyhow!("writer {w} died mid-flush"))?;
         }
         prof::add_since(C::WFlush, t_flush);
-        let links = std::mem::take(&mut self.links);
-        self.send(0, Work::LinkPass(links))?;
+        self.send(0, Work::LinkPass(links, independent))?;
         let mut modes = std::mem::take(&mut self.dir_modes);
         modes.retain(|(_, m)| *m != dir_default);
         self.send(0, Work::DirModes(modes))
@@ -126,6 +142,18 @@ impl DispatchSink {
                 c.written,
                 c.expect
             );
+            if let Some(open) = c.pending_open {
+                // Empty file (expect == 0): open and close on its writer.
+                self.send(
+                    c.writer,
+                    Work::Open {
+                        seq: c.seq,
+                        path: open.path,
+                        mode: open.mode,
+                        size: 0,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -201,17 +229,7 @@ impl Sink for DispatchSink {
                     Some(l) => least_loaded(l, seq as usize % nw),
                     None => seq as usize % nw,
                 };
-                if !self.dry {
-                    self.send(
-                        w,
-                        Work::Open {
-                            seq,
-                            path: rel,
-                            mode,
-                            size: rec.dat,
-                        },
-                    )?;
-                }
+                let pending_open = (!self.dry).then_some(PendingOpen { path: rel, mode });
                 self.cur = Some(Cur {
                     seq,
                     expect: rec.dat,
@@ -223,6 +241,7 @@ impl Sink for DispatchSink {
                     } else {
                         0
                     },
+                    pending_open,
                 });
                 self.st.files += 1;
                 self.prog.files.fetch_add(1, Relaxed);
@@ -241,13 +260,53 @@ impl Sink for DispatchSink {
         self.prog.bytes_out.fetch_add(len, Relaxed);
         if !self.dry {
             let writer = c.writer;
-            let work = Work::Slice {
-                seq: c.seq,
-                off,
-                piece,
-                prealloc: std::mem::take(&mut c.prealloc),
-            };
-            self.send(writer, work)?;
+            let last = c.written == c.expect;
+            let prealloc = std::mem::take(&mut c.prealloc);
+            if let Some(open) = c.pending_open.take() {
+                if last {
+                    return self.send(
+                        writer,
+                        Work::WriteFile {
+                            path: open.path,
+                            mode: open.mode,
+                            piece,
+                            prealloc,
+                        },
+                    );
+                }
+                let seq = c.seq;
+                let size = c.expect;
+                self.send(
+                    writer,
+                    Work::Open {
+                        seq,
+                        path: open.path,
+                        mode: open.mode,
+                        size,
+                    },
+                )?;
+                return self.send(
+                    writer,
+                    Work::Slice {
+                        seq,
+                        off,
+                        piece,
+                        prealloc,
+                        last: false,
+                    },
+                );
+            }
+            let seq = c.seq;
+            self.send(
+                writer,
+                Work::Slice {
+                    seq,
+                    off,
+                    piece,
+                    prealloc,
+                    last,
+                },
+            )?;
         }
         Ok(())
     }

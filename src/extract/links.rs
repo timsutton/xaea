@@ -14,7 +14,7 @@ pub(super) type Link = (Box<Path>, Box<str>);
 /// Below this many links the final pass stays on one thread. A `symlink(2)`
 /// on APFS costs tens of microseconds, so on a short pass thread spawn and
 /// queue handoff cost more than they save.
-const LINK_PAR_MIN: usize = 256;
+pub(super) const LINK_PAR_MIN: usize = 256;
 
 /// Ceiling on final-pass workers. APFS serialises metadata updates well
 /// before the core count: creating 12k links over a deep tree measured
@@ -23,23 +23,28 @@ const LINK_PAR_MIN: usize = 256;
 /// default `--writers` is 6, which is where that curve peaks.
 const LINK_PAR_MAX: usize = 8;
 
-/// The lowercased component-boundary prefixes of a clamped record path,
-/// shortest first; the last one is the whole path. Every guard comparison
-/// goes through this one walk, so a link can never be recorded under one
-/// spelling and matched under another. Case-insensitivity matters on
-/// case-insensitive volumes, where a link at `Payload/up` and a record at
-/// `payload/up/under` collide.
-fn lowered_prefixes(path: &Path) -> Vec<Vec<u8>> {
-    let mut acc: Vec<u8> = Vec::new();
-    path.components()
-        .map(|comp| {
-            if !acc.is_empty() {
-                acc.push(b'/');
-            }
-            acc.extend_from_slice(comp.as_os_str().to_string_lossy().to_lowercase().as_bytes());
-            acc.clone()
-        })
-        .collect()
+/// Normalize a clamped record path to a single lowercased `/`-separated string.
+/// Every guard comparison goes through this one walk, so a link can never be
+/// recorded under one spelling and matched under another. Component boundaries
+/// are the `b'/'` bytes in the result (sanitized archive paths contain only
+/// normal components). Case-insensitivity matters on case-insensitive volumes,
+/// where a link at `Payload/up` and a record at `payload/up/under` collide.
+fn lowered_path(path: &Path) -> String {
+    let mut s = String::with_capacity(path.as_os_str().len());
+    for comp in path.components() {
+        if !s.is_empty() {
+            s.push('/');
+        }
+        let lossy = comp.as_os_str().to_string_lossy();
+        if lossy.is_ascii() {
+            let start = s.len();
+            s.push_str(&lossy);
+            s[start..].make_ascii_lowercase();
+        } else {
+            s.push_str(&lossy.to_lowercase());
+        }
+    }
+    s
 }
 
 /// Final-pass symlink creation with the tar-attack guard: a symlink whose
@@ -48,12 +53,17 @@ fn lowered_prefixes(path: &Path) -> Vec<Vec<u8>> {
 /// the "link `x -> ..` then write `x/PWNED`" class entirely. Comparison is
 /// case-insensitive to match case-insensitive volumes.
 ///
-/// `workers` > 1 lets the *creations* run concurrently, but only for a link
-/// list that is pairwise independent (see [`links_are_independent`]); any
-/// other list — and any list shorter than [`LINK_PAR_MIN`] — runs the
-/// sequential pass below, unchanged.
-pub(super) fn link_pass(root: &Path, links: &[Link], workers: usize) -> Result<()> {
-    if links.len() >= LINK_PAR_MIN && workers > 1 && links_are_independent(links) {
+/// `workers` > 1 lets the *creations* run concurrently, but only when the
+/// caller proved `independent` via [`links_are_independent`] and the list is
+/// at least [`LINK_PAR_MIN`] entries; any other list runs the sequential pass
+/// below, unchanged.
+pub(super) fn link_pass(
+    root: &Path,
+    links: &[Link],
+    workers: usize,
+    independent: bool,
+) -> Result<()> {
+    if links.len() >= LINK_PAR_MIN && workers > 1 && independent {
         link_pass_par(root, links, workers)
     } else {
         link_pass_seq(root, links)
@@ -75,22 +85,24 @@ pub(super) fn link_pass(root: &Path, links: &[Link], workers: usize) -> Result<(
 /// an ancestor pair in either stream order, the guard only if the ancestor
 /// comes first) and it is *not* a verdict on the archive: false means "run
 /// the sequential pass", which still applies the guard exactly as written.
-fn links_are_independent(links: &[Link]) -> bool {
-    let prefixes: Vec<Vec<Vec<u8>>> = links.iter().map(|(p, _)| lowered_prefixes(p)).collect();
-    let mut all: HashSet<&[u8]> = HashSet::with_capacity(links.len());
-    for p in &prefixes {
-        if let Some(whole) = p.last()
-            && !all.insert(whole)
-        {
+pub(super) fn links_are_independent(links: &[Link]) -> bool {
+    let lowered: Vec<String> = links.iter().map(|(p, _)| lowered_path(p)).collect();
+    let mut all: HashSet<&str> = HashSet::with_capacity(links.len());
+    for s in &lowered {
+        if !all.insert(s.as_str()) {
             return false; // two records name the same link: last-writer-wins today
         }
     }
     // Strict ancestors of every path, matched against every link rather
     // than (as the guard does) only earlier ones.
-    !prefixes.iter().any(|p| {
-        p.split_last()
-            .is_some_and(|(_, ancestors)| ancestors.iter().any(|a| all.contains(&a[..])))
-    })
+    for s in &lowered {
+        for (i, b) in s.bytes().enumerate() {
+            if b == b'/' && all.contains(&s[..i]) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Create one link record. `symlink(2)` first: in the common case the parent
@@ -126,16 +138,17 @@ fn create_link(root: &Path, path: &Path, target: &str) -> Result<()> {
 /// The original pass: guard each link against the links created before it,
 /// then create it, in stream order, on this thread.
 fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
-    let mut created: HashSet<Vec<u8>> = HashSet::new();
+    let mut created: HashSet<String> = HashSet::new();
     for (path, target) in links {
-        let mut prefixes = lowered_prefixes(path);
-        let whole = prefixes.pop().unwrap_or_default();
-        if let Some(hit) = prefixes.iter().find(|a| created.contains(*a)) {
-            bail!(
-                "refusing symlink {}: traverses archive-created symlink {}",
-                path.display(),
-                String::from_utf8_lossy(hit)
-            );
+        let whole = lowered_path(path);
+        for (i, b) in whole.bytes().enumerate() {
+            if b == b'/' && created.contains(&whole[..i]) {
+                bail!(
+                    "refusing symlink {}: traverses archive-created symlink {}",
+                    path.display(),
+                    &whole[..i]
+                );
+            }
         }
         create_link(root, path, target)?;
         created.insert(whole);
@@ -196,16 +209,12 @@ mod tests {
         let l = |p: &str, t: &str| (PathBuf::from(p).into_boxed_path(), Box::<str>::from(t));
 
         // Fast path, missing parent, and a file occupying the name.
-        link_pass(
-            &root,
-            &[
-                l("d/plain", "t1"),
-                l("new/deeper/link", "t2"),
-                l("d/occupied", "t3"),
-            ],
-            6,
-        )
-        .unwrap();
+        let ok_links = [
+            l("d/plain", "t1"),
+            l("new/deeper/link", "t2"),
+            l("d/occupied", "t3"),
+        ];
+        link_pass(&root, &ok_links, 6, links_are_independent(&ok_links)).unwrap();
         for (p, t) in [
             ("d/plain", "t1"),
             ("new/deeper/link", "t2"),
@@ -215,11 +224,13 @@ mod tests {
         }
 
         // A real directory in the way is refused, not replaced.
-        assert!(link_pass(&root, &[l("d/isdir", "t4")], 6).is_err());
+        let isdir = [l("d/isdir", "t4")];
+        assert!(link_pass(&root, &isdir, 6, links_are_independent(&isdir)).is_err());
         assert!(root.join("d/isdir").is_dir());
 
         // Traversing a symlink created earlier in the same pass is refused.
-        assert!(link_pass(&root, &[l("x", "."), l("x/y", "t5")], 6).is_err());
+        let trav = [l("x", "."), l("x/y", "t5")];
+        assert!(link_pass(&root, &trav, 6, links_are_independent(&trav)).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -319,7 +330,7 @@ mod tests {
         seed_data_phase(&a);
         seed_data_phase(&b);
         link_pass_seq(&a, &recs).unwrap();
-        link_pass(&b, &recs, 8).unwrap();
+        link_pass(&b, &recs, 8, links_are_independent(&recs)).unwrap();
         let (sa, sb) = (snapshot(&a), snapshot(&b));
         assert_eq!(sa.len(), sb.len());
         let diff: Vec<_> = sa.iter().zip(&sb).filter(|(x, y)| x != y).collect();
@@ -340,7 +351,9 @@ mod tests {
         assert!(!links_are_independent(&recs));
         let root = fresh_root("nested");
         seed_data_phase(&root);
-        let err = link_pass(&root, &recs, 8).unwrap_err().to_string();
+        let err = link_pass(&root, &recs, 8, links_are_independent(&recs))
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("traverses archive-created symlink"),
             "unexpected error: {err}"
@@ -414,7 +427,7 @@ mod tests {
             if workers == 1 {
                 link_pass_seq(&root, &recs).unwrap();
             } else {
-                link_pass(&root, &recs, workers).unwrap();
+                link_pass(&root, &recs, workers, links_are_independent(&recs)).unwrap();
             }
             let dt = t.elapsed().as_secs_f64();
             println!(
