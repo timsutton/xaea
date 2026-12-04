@@ -806,3 +806,16 @@ Platform caveat: all of the above was tuned on macOS/APFS by design. On
 Linux the code builds and runs cleanly, but treat the defaults as
 starting points — re-run the grid via `--jobs`/`--writers` before
 trusting them.
+
+To benchmark on local Linux hardware via Kubernetes (see `~/git/homelab/k8s/bench/`),
+use `scripts/bench_k8s.py`. It cross-compiles `xaea` with `cargo zigbuild`, caches
+`.aea` fixtures on the runner's persistent XFS volume, checks node quietness
+before and after each run, and executes `scripts/bench.py` (or `--stats` with
+`--features profile` and `XAEA_STATS=1`) against `--fs xfs|ext4|tmpfs`:
+
+```sh
+scripts/bench_k8s.py --status
+scripts/bench_k8s.py -d fixtures/Xcode_27.3_beta_2.aea 'lzma-turbo=--decoder lzma-turbo' 'liblzma=--decoder liblzma'
+scripts/bench_k8s.py --fs xfs fixtures/Xcode_27.3_beta_2.aea 'w4=-w 4' 'w8=-w 8' 'w12=-w 12'
+scripts/bench_k8s.py --stats Xcode_27.3_beta_2.aea
+```
