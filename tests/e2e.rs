@@ -370,6 +370,74 @@ fn tampering_is_detected() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// Walk the AEA1 cluster headers and return `(data_off, orig, comp)` for every
+/// segment in payload order.
+fn segment_layout(b: &[u8]) -> Vec<(usize, u32, u32)> {
+    let auth_len = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+    let root_off = 12 + auth_len + 128 + 32 + 32 + 32;
+    let root = &b[root_off..root_off + 0x30];
+    let orig_total = u64::from_le_bytes(root[0..8].try_into().unwrap());
+    let seg_size = u32::from_le_bytes(root[0x10..0x14].try_into().unwrap());
+    let spc = u32::from_le_bytes(root[0x14..0x18].try_into().unwrap()) as usize;
+    let total_segs = orig_total.div_ceil(u64::from(seg_size)).max(1) as usize;
+    let seg_hdr_len = 8 + 32; // u32 orig, u32 comp, SHA-256 checksum
+    let mut cur = root_off + 0x30 + 32; // past first cluster MAC
+    let mut out = Vec::with_capacity(total_segs);
+    while out.len() < total_segs {
+        let n = spc.min(total_segs - out.len());
+        let seghdrs_off = cur;
+        cur += spc * seg_hdr_len + 32 + spc * 32; // headers + nextchmac + seghmacs
+        for s in 0..n {
+            let ho = seghdrs_off + s * seg_hdr_len;
+            let orig = u32::from_le_bytes(b[ho..ho + 4].try_into().unwrap());
+            let comp = u32::from_le_bytes(b[ho + 4..ho + 8].try_into().unwrap());
+            out.push((cur, orig, comp));
+            cur += comp as usize;
+        }
+    }
+    out
+}
+
+#[test]
+fn extract_rejects_tampered_segment_mac_compressed_and_stored() {
+    let dir = tmpdir("segmac-inline");
+    let aea = fixture("archive.aea");
+    let bytes = fs::read(&aea).unwrap();
+    let segs = segment_layout(&bytes);
+    let comp_seg = segs
+        .iter()
+        .enumerate()
+        .find(|(_, (_, orig, comp))| comp != orig)
+        .expect("synthetic archive has compressed segments");
+    let stored_seg = segs
+        .iter()
+        .enumerate()
+        .find(|(_, (_, orig, comp))| comp == orig)
+        .expect("synthetic archive has a stored (comp == orig) segment");
+
+    for (label, (idx, &(off, _, _))) in [("compressed", comp_seg), ("stored", stored_seg)] {
+        let tampered = dir.join(format!("{label}.aea"));
+        fs::copy(&aea, &tampered).unwrap();
+        flip_byte(&tampered, off);
+        let run = xaea()
+            .arg("extract")
+            .arg(&tampered)
+            .arg(dir.join(format!("out-{label}")))
+            .output()
+            .unwrap();
+        assert!(
+            !run.status.success(),
+            "{label} segment {idx} flip must fail extract"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("segment MAC mismatch"),
+            "{label} segment {idx} should report inline segment MAC mismatch, got: {stderr}"
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn extract_into_populated_dir_ok_but_top_level_collision_aborts() {
     let dir = tmpdir("outpolicy");
