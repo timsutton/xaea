@@ -102,8 +102,8 @@ concentrated the work).
 
 | knob | default | measured rationale |
 |---|---|---|
-| decoders `--jobs` | cores−1 (min 2) | writers are I/O-blocked, so decoders may oversubscribe CPU: A/B 8.42/8.94 s vs 9.09/9.44 s for cores (commit `39fef48`) |
-| writers `--writers` | 6 | >4 writers *hurt* before the syscall offload (contention); after offloading syscalls onto them, 6 won the grid (j12w6 = 8.80 s) |
+| decoders `--jobs` | `cores−1` plain / `--dry-run`, `cores/2` when compressing (min 2) | plain writers are I/O-blocked, so `cores−1` wins (A/B 8.42 vs 9.09 s, `39fef48`); compressed writers burn LZBITMAP + APFS CPU, so `cores/2` beats `cores−1` by **−0.66 s (−7.2%, 6/6)** and **−0.85 GiB RSS** on M4 Max (16c) |
+| writers `--writers` | 6 plain, 10 when compressing | >4 writers *hurt* before the syscall offload (contention); after offloading syscalls onto them, 6 won plain (j12w6 = 8.80 s) and 10 won compressed |
 | decoder channel `--readahead` | min(160, RAM/8 ÷ segment size), floor `nd + 4` | was `nd + 4` (19), which stopped decoders running ahead during the writer-bound first half of the archive; 160 gives −9% (M3 Max) / −7% (M4 Max) wall for +1.5–2 GiB peak RSS, so it is capped to 1/8 of physical RAM (64 on 8 GB, 128 on 16 GB, 160 from 32 GB). Not yet measured under real memory pressure. See "Profiling build" below |
 | writer queue | 32 per writer | queue depth 12 cost **~1.5 s** of parser throughput via backpressure; 32 restored in the hardening batch. Worst case pinned memory: writers × 32 × segment size ≈ **3 GiB** — deliberate trade, documented in `extract.rs` |
 
@@ -957,6 +957,42 @@ Why it did not pay off on macOS:
   Linux would see a much larger fault reduction from either pooling or a
   caching allocator (`jemalloc`/`mimalloc`), though that was not measured here
   (no Docker/Linux runner on the M4 Max host).
+
+## Mode-aware `--jobs` default for compressed extraction
+
+Post-PR #125 (no 4 competing `segmac` threads) and PR #127 (tighter writer hot
+path), re-sweeping `--jobs` in default compressed mode (`-w 10`) on the M4 Max
+(16c: 12P + 4E, 128 GiB, `origin/main` @ `01426de`, `Xcode_27.3_beta_2.aea`,
+warm cache, 1 warmup + 6 interleaved rotating rounds, `caffeinate -i`, waiting
+for `fseventsd` to settle after each `rm -rf`):
+
+| `-j` | wall (mean ± σ) | paired Δ vs default (`j=15`) | rounds faster | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| **`j=8`** | **8.504 ± 0.209 s** | **−0.661 ± 0.059 s (−7.2%)** | **6 / 6** | **100.85 s** | **3.04 GiB (−0.85 GiB)** | **241.4k (−63k)** |
+| `j=10` | 8.794 ± 0.126 s | −0.370 ± 0.065 s (−4.0%) | 6 / 6 | 101.60 s | 3.50 GiB (−0.39 GiB) | 272.6k (−32k) |
+| `j=12` | 8.950 ± 0.135 s | −0.215 ± 0.044 s (−2.3%) | 6 / 6 | 103.22 s | 3.65 GiB (−0.24 GiB) | 284.0k (−20k) |
+| `j=6` | 8.961 ± 0.142 s | −0.203 ± 0.035 s (−2.2%) | 6 / 6 | 100.19 s | 2.23 GiB (−1.66 GiB) | 202.6k (−102k) |
+| `j=15` *(old default)* | 9.165 ± 0.198 s | baseline | — | 104.14 s | 3.89 GiB | 304.3k |
+
+Same sweep on M3 Max (16c: 12P + 4E, 128 GiB, 1 warmup + 5 interleaved rotating rounds):
+
+| `-j` | wall (mean ± σ) | paired Δ vs old default (`j=15`) | rounds faster | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `j=6` | 10.726 ± 0.335 s | −1.170 ± 0.470 s (−9.8%) | 5 / 5 | 115.96 s | 3.16 GiB (−0.70 GiB) | 249.9k (−52k) |
+| **`j=8`** | **11.110 ± 0.522 s** | **−0.786 ± 0.216 s (−6.6%)** | **5 / 5** | **118.43 s** | **3.40 GiB (−0.46 GiB)** | **268.9k (−33k)** |
+| `j=10` | 11.611 ± 0.385 s | −0.284 ± 0.283 s (−2.4%) | 3 / 5 | 119.84 s | 3.52 GiB (−0.34 GiB) | 274.8k (−27k) |
+| `j=12` | 11.749 ± 0.525 s | −0.147 ± 0.487 s (−1.2%) | 2 / 5 | 120.47 s | 3.65 GiB (−0.21 GiB) | 285.1k (−17k) |
+| `j=15` *(old default)* | 11.896 ± 0.828 s | baseline | — | 121.71 s | 3.86 GiB | 302.1k |
+
+With `writers = 10` burning LZBITMAP + APFS CPU, `j = 15` puts 26 active
+threads on 16 cores; `j = 8` (`cores / 2`) puts 18 threads on 16 cores,
+avoiding P-core starvation during the file-heavy first half while keeping the
+readahead window fed for the large-file tail (on M4 Max, `j = 6` starts to
+under-feed the faster writers in the tail, making `cores / 2` the right
+cross-machine balance). Since `writers` already selects its default by mode
+(`if compress { 10 } else { 6 }`), `decoders` now does the same:
+`(cores / 2).max(2)` when `compress` is true, and
+`cores.saturating_sub(1).max(2)` for `--no-compress` and `--dry-run`.
 
 ## Re-measuring
 

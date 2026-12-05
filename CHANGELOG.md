@@ -12,6 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+* Default decoder count (`--jobs`) for compressed extraction is now `cores/2`
+  (min 2) instead of `cores-1`, keeping plain (`--no-compress`) and `--dry-run`
+  at `cores-1`. On M4 Max (16c), this cuts default compressed extraction wall
+  time by ~7% (−0.66 s) and peak RSS by ~0.85 GiB (−22%) by avoiding P-core
+  contention with the 10 encoding writers.
 * Segment HMAC-SHA256 verification now runs inline inside the decoder threads
   using a reusable read buffer instead of a separate full-file mmap pass,
   reducing peak RSS by ~2 GiB on Xcode archives (~34%–66% lower depending on
