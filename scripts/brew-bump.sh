@@ -29,7 +29,11 @@ set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN must be able to push to and open PRs in the tap repo}"
 
-tag="${1:?usage: brew-bump.sh v.X.Y.Z}"
+tag="${1:-${GITHUB_REF_NAME:-}}"
+if [ -z "$tag" ]; then
+  echo "::error::no tag: pass v.X.Y.Z as the argument or set GITHUB_REF_NAME" >&2
+  exit 1
+fi
 case "$tag" in
   v[0-9]*.[0-9]*.[0-9]*) ;;
   *) echo "::error::tag must look like v0.0.0, not '$tag'" >&2; exit 1 ;;
