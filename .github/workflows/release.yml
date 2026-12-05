@@ -135,7 +135,7 @@ jobs:
     # the build and provenance jobs skip themselves, and this job runs anyway
     # against the given existing tag — a test hook for the PR-opening path.
     # (needs.* on a skipped dependency reports 'skipped', not failure.)
-    if: ${{ !cancelled() && (inputs.tap_tag != '' || (needs.provenance.result == 'success' && !inputs.snapshot)) }}
+    if: ${{ !cancelled() && ((inputs.tap_tag != '' && inputs.snapshot) || (needs.provenance.result == 'success' && !inputs.snapshot)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read # read this repo's release assets

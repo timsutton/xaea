@@ -15,7 +15,9 @@
 # are not stable, so it can only be pinned by measuring).
 #
 # Environment:
-#   TAG                  release tag, e.g. v0.2.2 (required argument)
+#   TAG                  release tag, e.g. v0.2.2; falls back to the first
+#                        argument, then to GITHUB_REF_NAME when it looks like
+#                        a tag (the release workflow passes it as $1)
 #   GH_TOKEN             token that can push branches to and open PRs in the
 #                        tap repo; the release workflow's GITHUB_TOKEN can't
 #                        (required)
@@ -43,10 +45,11 @@ elif [ -x /usr/local/Homebrew/bin/brew ]; then
 fi
 command -v brew >/dev/null 2>&1 || { echo "::error::brew is still not on PATH after install" >&2; exit 1; }
 
+# Tag resolution: the first argument wins; otherwise GITHUB_REF_NAME is used
+# when it looks like a tag (on a tag push it is the tag; on a dispatch it is
+# the branch, so a branch name is rejected rather than trusted).
 tag="${1:-}"
 if [ -z "$tag" ]; then
-  # On a tag push GITHUB_REF_NAME is the tag; on a workflow_dispatch it is the
-  # branch, so only trust it when it actually looks like a tag.
   case "${GITHUB_REF_NAME:-}" in
     v[0-9]*.[0-9]*.[0-9]*) tag="$GITHUB_REF_NAME" ;;
   esac
