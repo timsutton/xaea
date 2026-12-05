@@ -3,6 +3,13 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Added
+
+* Each release now opens a pull request against `timsutton/homebrew-formulae`
+  bumping the xaea formula and cask, instead of the tap being updated by hand.
+
 ## 0.2.2 - 2026-12-05
 
 ### Added
