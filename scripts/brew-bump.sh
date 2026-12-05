@@ -29,6 +29,20 @@ set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN must be able to push to and open PRs in the tap repo}"
 
+# The GitHub-hosted Linux runners do not ship Homebrew; install it if missing
+# (the macOS runners, used for real builds, already have it).
+if ! command -v brew >/dev/null 2>&1; then
+  curl -fsSL --retry 3 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh | NONINTERACTIVE=1 bash
+fi
+if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+  eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+elif [ -x /opt/homebrew/bin/brew ]; then
+  eval "$(/opt/homebrew/bin/brew shellenv)"
+elif [ -x /usr/local/Homebrew/bin/brew ]; then
+  eval "$(/usr/local/Homebrew/bin/brew shellenv)"
+fi
+command -v brew >/dev/null 2>&1 || { echo "::error::brew is still not on PATH after install" >&2; exit 1; }
+
 tag="${1:-}"
 if [ -z "$tag" ]; then
   # On a tag push GITHUB_REF_NAME is the tag; on a workflow_dispatch it is the
