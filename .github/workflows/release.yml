@@ -24,6 +24,10 @@ on:
         description: "Dry run — build every asset, publish nothing"
         type: boolean
         default: false
+      tap_tag:
+        description: "Only with a dry run: open the Homebrew tap bump PR for this existing tag instead of building (e.g. v0.2.2)"
+        type: string
+        default: ""
 
 # Don't cancel an in-flight release; don't run two at once either.
 concurrency:
@@ -40,6 +44,9 @@ jobs:
     name: Build & upload
     # macOS targets build natively with cargo (Apple SDK, both archs); the
     # Linux assets are zig-cross-linked from this runner via cargo-zigbuild.
+    # Skipped for the tap-bump-only dispatch (snapshot + tap_tag), which runs
+    # no build at all.
+    if: ${{ !(inputs.snapshot && inputs.tap_tag != '') }}
     runs-on: macos-latest
     permissions:
       contents: write # goreleaser creates the draft GitHub Release
@@ -115,3 +122,30 @@ jobs:
           done
           gh release upload "$TAG" "$provenance" --clobber
           gh release edit "$TAG" --draft=false
+
+  # Opens a PR against the Homebrew tap bumping the xaea formula and cask to
+  # the release just published. Runs after the release is public so the assets
+  # and checksums file the script verifies against exist; provenance is
+  # deliberately not part of it. Failing here does not un-publish the release;
+  # the tap PR can always be re-run or opened by hand.
+  homebrew:
+    name: Bump Homebrew tap
+    needs: [release, provenance]
+    # Real releases: after the release is public. Dry runs with a tap_tag:
+    # the build and provenance jobs skip themselves, and this job runs anyway
+    # against the given existing tag — a test hook for the PR-opening path.
+    # (needs.* on a skipped dependency reports 'skipped', not failure.)
+    if: ${{ !cancelled() && ((inputs.tap_tag != '' && inputs.snapshot) || (needs.provenance.result == 'success' && !inputs.snapshot)) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # read this repo's release assets
+    env:
+      GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      # Not GITHUB_REF_NAME: on a dispatch that is the branch, and overriding
+      # it here would shadow the real ref for every other tool in the job.
+      BREW_BUMP_TAG: ${{ inputs.tap_tag != '' && inputs.tap_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Open tap bump PR
+        run: scripts/brew-bump.sh "${BREW_BUMP_TAG:-}"
