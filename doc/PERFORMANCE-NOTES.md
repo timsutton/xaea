@@ -974,12 +974,24 @@ for `fseventsd` to settle after each `rm -rf`):
 | `j=6` | 8.961 ± 0.142 s | −0.203 ± 0.035 s (−2.2%) | 6 / 6 | 100.19 s | 2.23 GiB (−1.66 GiB) | 202.6k (−102k) |
 | `j=15` *(old default)* | 9.165 ± 0.198 s | baseline | — | 104.14 s | 3.89 GiB | 304.3k |
 
+Same sweep on M3 Max (16c: 12P + 4E, 128 GiB, 1 warmup + 5 interleaved rotating rounds):
+
+| `-j` | wall (mean ± σ) | paired Δ vs old default (`j=15`) | rounds faster | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `j=6` | 10.726 ± 0.335 s | −1.170 ± 0.470 s (−9.8%) | 5 / 5 | 115.96 s | 3.16 GiB (−0.70 GiB) | 249.9k (−52k) |
+| **`j=8`** | **11.110 ± 0.522 s** | **−0.786 ± 0.216 s (−6.6%)** | **5 / 5** | **118.43 s** | **3.40 GiB (−0.46 GiB)** | **268.9k (−33k)** |
+| `j=10` | 11.611 ± 0.385 s | −0.284 ± 0.283 s (−2.4%) | 3 / 5 | 119.84 s | 3.52 GiB (−0.34 GiB) | 274.8k (−27k) |
+| `j=12` | 11.749 ± 0.525 s | −0.147 ± 0.487 s (−1.2%) | 2 / 5 | 120.47 s | 3.65 GiB (−0.21 GiB) | 285.1k (−17k) |
+| `j=15` *(old default)* | 11.896 ± 0.828 s | baseline | — | 121.71 s | 3.86 GiB | 302.1k |
+
 With `writers = 10` burning LZBITMAP + APFS CPU, `j = 15` puts 26 active
 threads on 16 cores; `j = 8` (`cores / 2`) puts 18 threads on 16 cores,
 avoiding P-core starvation during the file-heavy first half while keeping the
-readahead window fed for the large-file tail. Since `writers` already selects
-its default by mode (`if compress { 10 } else { 6 }`), `decoders` now does the
-same: `(cores / 2).max(2)` when `compress` is true, and
+readahead window fed for the large-file tail (on M4 Max, `j = 6` starts to
+under-feed the faster writers in the tail, making `cores / 2` the right
+cross-machine balance). Since `writers` already selects its default by mode
+(`if compress { 10 } else { 6 }`), `decoders` now does the same:
+`(cores / 2).max(2)` when `compress` is true, and
 `cores.saturating_sub(1).max(2)` for `--no-compress` and `--dry-run`.
 
 ## Re-measuring
