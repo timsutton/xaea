@@ -74,7 +74,7 @@ pub struct ExtractArgs {
     /// Verification is on by default.
     #[arg(long)]
     pub no_verify: bool,
-    /// Decoder threads (default: cores-1, min 2)
+    /// Decoder threads (default: cores-1, or cores/2 when compressing, min 2)
     #[arg(short, long)]
     pub jobs: Option<usize>,
     /// Writer threads; execute all filesystem syscalls (default: 6, or

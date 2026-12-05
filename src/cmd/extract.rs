@@ -35,15 +35,14 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     // populated directory (the cwd, by default) is fine. Collisions with
     // the archive's own top-level entries are caught by the extractor
     // before it writes the first byte of the colliding entry.
-    // Tuned on M3 Max (16c): writers spend most of their time blocked on
-    // fs syscalls, so decoders can safely oversubscribe the CPU — cores-1
-    // beat every lower count in A/B runs (8.4s vs 9.1s).
     let cores = std::thread::available_parallelism()?.get();
-    let decoders = args.jobs.unwrap_or_else(|| cores.saturating_sub(1).max(2));
     // Output I/O (it may create `out` to probe it), so it joins the other
     // output-side failures under code 6.
     let compress = extract::resolve_compress(out, args.compress_policy(), args.dry_run)
         .with_exit(Exit::Extraction)?;
+    let decoders = args
+        .jobs
+        .unwrap_or_else(|| default_decoders(cores, compress));
     let opts = extract::Opts {
         out: out.to_path_buf(),
         dry: args.dry_run,
@@ -95,4 +94,39 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Default decoder thread count.
+///
+/// Plain extraction (`--no-compress`) and `--dry-run` leave writers I/O-blocked
+/// (or idle), so decoders can safely oversubscribe the CPU at `cores - 1`.
+/// Compressed extraction makes the 10 writers CPU-bound on LZBITMAP encoding
+/// and APFS xattr writes, so halving decoders to `cores / 2` avoids starving
+/// writers of P-cores (M4 Max 16c: `j=8` beats `j=15` by −0.66 s / −7.2% wall
+/// and −0.85 GiB peak RSS across 6/6 interleaved rounds).
+fn default_decoders(cores: usize, compress: bool) -> usize {
+    if compress {
+        (cores / 2).max(2)
+    } else {
+        cores.saturating_sub(1).max(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_decoders_scales_with_mode_and_cores() {
+        assert_eq!(default_decoders(16, false), 15);
+        assert_eq!(default_decoders(16, true), 8);
+        assert_eq!(default_decoders(14, false), 13);
+        assert_eq!(default_decoders(14, true), 7);
+        assert_eq!(default_decoders(8, false), 7);
+        assert_eq!(default_decoders(8, true), 4);
+        assert_eq!(default_decoders(2, false), 2);
+        assert_eq!(default_decoders(2, true), 2);
+        assert_eq!(default_decoders(1, false), 2);
+        assert_eq!(default_decoders(1, true), 2);
+    }
 }
