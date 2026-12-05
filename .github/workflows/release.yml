@@ -131,6 +131,7 @@ jobs:
     # Real releases: after the release is public. Dry runs with a tap_tag:
     # the build and provenance jobs skip themselves, and this job runs anyway
     # against the given existing tag — a test hook for the PR-opening path.
+    # (needs.* on a skipped dependency reports 'skipped', not failure.)
     if: ${{ !cancelled() && (inputs.tap_tag != '' || (needs.provenance.result == 'success' && !inputs.snapshot)) }}
     runs-on: ubuntu-latest
     permissions:
