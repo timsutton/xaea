@@ -27,6 +27,8 @@
 #   RUNNER_TEMP          scratch dir (defaults to a temp dir)
 set -euo pipefail
 
+: "${GH_TOKEN:?GH_TOKEN must be able to push to and open PRs in the tap repo}"
+
 tag="${1:?usage: brew-bump.sh v.X.Y.Z}"
 case "$tag" in
   v[0-9]*.[0-9]*.[0-9]*) ;;
@@ -58,6 +60,7 @@ src_sha=$(shasum -a 256 "$src" | awk '{print $1}')
 sums_name="xaea_${version}_checksums.txt"
 archive_name="xaea_${version}_darwin_universal.tar.gz"
 archive="$work/$archive_name"
+# Reading the release may need a different token than pushing to the tap.
 GH_TOKEN="${HOMEBREW_READ_TOKEN:-$GH_TOKEN}" gh release download "$tag" \
   --repo "$xaea_repo" --pattern "$sums_name" --pattern "$archive_name" \
   --dir "$work"
@@ -77,15 +80,14 @@ fi
 
 # --- let Homebrew make the edits ------------------------------------------
 
-# brew needs the tap installed under its own name to run the bump commands;
-# tap it from a clone whose origin carries the token so the commands can push
-# later if ever asked to.
-rm -rf "$work/tap" "$work/proposals" "$work/proposals-cask" "$work/proposals-formula"
-mkdir -p "$work/proposals" "$work/proposals-cask" "$work/proposals-formula"
+# brew needs the tap installed under its own name to run the bump commands.
+# Clone it with the token in the origin URL, then tap the local path: brew
+# keeps the clone (and its authenticated origin) instead of re-cloning over
+# SSH or anonymously, which a GitHub-URL tap would do.
+rm -rf "$work/tap" "$work/proposals-cask" "$work/proposals-formula"
+mkdir -p "$work/proposals-cask" "$work/proposals-formula"
 git clone --quiet --depth 1 --branch "$tap_branch" \
   "https://x-access-token:$GH_TOKEN@github.com/$tap_repo.git" "$work/tap"
-# A local-path tap keeps the clone's origin, so pushes go to GitHub with the
-# token; a GitHub-URL tap would be re-cloned over SSH or anonymously.
 brew tap "$tap_owner/brew-bump-xaea" "$work/tap" >/dev/null
 brew trust "$tap_owner/brew-bump-xaea" >/dev/null
 full_name="$tap_owner/brew-bump-xaea/xaea"

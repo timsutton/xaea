@@ -24,6 +24,10 @@ on:
         description: "Dry run — build every asset, publish nothing"
         type: boolean
         default: false
+      tap_tag:
+        description: "Only with a dry run: open the Homebrew tap bump PR for this existing tag instead of building (e.g. v0.2.2)"
+        type: string
+        default: ""
 
 # Don't cancel an in-flight release; don't run two at once either.
 concurrency:
@@ -123,15 +127,18 @@ jobs:
   # the tap PR can always be re-run or opened by hand.
   homebrew:
     name: Bump Homebrew tap
-    needs: provenance
-    if: ${{ !inputs.snapshot }}
+    needs: [release, provenance]
+    # Real releases: after the release is public. Dry runs with a tap_tag:
+    # the build and provenance jobs skip themselves, and this job runs anyway
+    # against the given existing tag — a test hook for the PR-opening path.
+    if: ${{ !cancelled() && (inputs.tap_tag != '' || (needs.provenance.result == 'success' && !inputs.snapshot)) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read # read this repo's release assets
     env:
       GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
-      GITHUB_REF_NAME: ${{ github.ref_name }}
+      GITHUB_REF_NAME: ${{ inputs.tap_tag != '' && inputs.tap_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Open tap bump PR
