@@ -115,3 +115,24 @@ jobs:
           done
           gh release upload "$TAG" "$provenance" --clobber
           gh release edit "$TAG" --draft=false
+
+  # Opens a PR against the Homebrew tap bumping the xaea formula and cask to
+  # the release just published. Runs after the release is public so the assets
+  # and checksums file the script verifies against exist; provenance is
+  # deliberately not part of it. Failing here does not un-publish the release;
+  # the tap PR can always be re-run or opened by hand.
+  homebrew:
+    name: Bump Homebrew tap
+    needs: provenance
+    if: ${{ !inputs.snapshot }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # read this repo's release assets
+    env:
+      GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      GITHUB_REF_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Open tap bump PR
+        run: scripts/brew-bump.sh
