@@ -44,6 +44,9 @@ jobs:
     name: Build & upload
     # macOS targets build natively with cargo (Apple SDK, both archs); the
     # Linux assets are zig-cross-linked from this runner via cargo-zigbuild.
+    # Skipped for the tap-bump-only dispatch (snapshot + tap_tag), which runs
+    # no build at all.
+    if: ${{ !(inputs.snapshot && inputs.tap_tag != '') }}
     runs-on: macos-latest
     permissions:
       contents: write # goreleaser creates the draft GitHub Release
