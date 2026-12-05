@@ -917,6 +917,47 @@ Key findings:
   so further large wins in compressed mode require reducing kernel metadata
   syscalls or LZBITMAP cost rather than user-space buffer/channel overhead.
 
+## Pooled 16 MiB `SegBuf` allocations (rejected on macOS)
+
+Tested replacing per-segment `Arc::<[u8]>::new_uninit_slice(orig)` +
+`write_bytes(dst, 0, orig)` in `lzma_turbo_decode` with a bounded LIFO
+`SegPool` (`Weak`-backed recycle on last `SegBuf`/`Piece` drop, zero-fill
+eliminated on recycled buffers) against `main` (`23e95be`, post-PR #127) on
+`Xcode_27.3_beta_2.aea` (warm cache, 6 interleaved rotating-order rounds per
+mode, `caffeinate -i`, verified bit-for-bit against `Xcode-beta.app`).
+
+M4 Max (16c / 128 GiB, starting load 1.73, 2-way `main` vs `pooled-segbuf`):
+
+| mode | variant | wall (mean ± σ) | Δ vs main (paired) | CPU | peak RSS | minor faults |
+|---|---|---|---|---|---|---|
+| `--dry-run` | `main` | 3.676 ± 0.097 s | — | 53.65 s | 1.07 GiB | 82.6k |
+| `--dry-run` | `pooled-segbuf` | 3.773 ± 0.195 s | +0.097 ± 0.144 s (+2.6%, 3/6 faster) | 54.70 s | 1.08 GiB | 81.3k |
+| `--no-compress` | `main` | 5.208 ± 0.128 s | — | 66.70 s | 3.13 GiB | 224.2k |
+| `--no-compress` | `pooled-segbuf` | 5.120 ± 0.051 s | −0.089 ± 0.143 s (−1.7%, 4/6 faster) | 66.08 s | 3.33 GiB | 229.4k |
+| default (`compress`) | `main` | 9.179 ± 0.111 s | — | 105.53 s | 3.89 GiB | 302.7k |
+| default (`compress`) | `pooled-segbuf` | 9.216 ± 0.062 s | +0.038 ± 0.102 s (+0.4%, 1/6 faster) | 105.63 s | 3.89 GiB | 303.0k |
+
+Why it did not pay off on macOS:
+
+- **macOS `libmalloc` already reuses 16 MiB buffers**: 624 × 16 MiB = 9.75 GiB
+  is 639k 16 KiB pages, yet `main` already incurs only 82.6k / 224.2k / 302.7k
+  minor faults — essentially the compulsory first-touch faults of the peak
+  working set (`1.07 / 3.13 / 3.89 GiB` = `70k / 205k / 255k` pages) plus
+  decoder/writer scratch. A user-space pool cannot eliminate compulsory
+  first-touch faults.
+- **Zero-fill removal is in the noise**: 9.75 GiB of parallel `memset(0)` across
+  15 cores at Apple Silicon memory bandwidth costs ~10–30 ms wall (~0.3% on
+  quiet `--dry-run` rounds, buried in OS/APFS jitter on real extracts).
+- **Private pooling costs +0.20 GiB RSS in `--no-compress`**: keeping idle
+  16 MiB buffers in a private `Vec` prevents `libmalloc` from reusing that
+  memory for other allocations or marking pages `MADV_FREE_REUSABLE`, raising
+  peak RSS from 3.13 → 3.33 GiB (+200 MiB) and minor faults by +5.2k (+2.3%).
+- **Linux caveat**: glibc's default `M_MMAP_THRESHOLD` sends 16 MiB allocations
+  straight to `mmap`/`munmap` (~2.55M 4 KiB minor faults across 9.75 GiB), so
+  Linux would see a much larger fault reduction from either pooling or a
+  caching allocator (`jemalloc`/`mimalloc`), though that was not measured here
+  (no Docker/Linux runner on the M4 Max host).
+
 ## Re-measuring
 
 ```sh
