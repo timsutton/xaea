@@ -142,6 +142,13 @@ done
 # --- apply the proposals to the clone --------------------------------------
 
 cd "$work/tap"
+# If a PR for this version is already open, leave it alone: deleting the head
+# branch would close it, and re-pushing would not reopen it.
+open_prs=$(gh pr list --repo "$tap_repo" --head "$branch" --state open --json number --jq 'length')
+if [ "$open_prs" != "0" ]; then
+  echo "A PR for $branch is already open; leaving it alone."
+  exit 0
+fi
 # A leftover branch from an earlier failed run is replaced, not collided with.
 git push --quiet origin --delete "$branch" 2>/dev/null || true
 git switch -c "$branch"
@@ -172,16 +179,18 @@ with open("xaea.rb", "w") as f:
     f.write(formula["formulae"]["xaea"])
 PY
 
-if ! git diff --quiet; then
-  if ! ruby -c xaea.rb >/dev/null || ! ruby -c Casks/xaea.rb >/dev/null; then
-    echo "::error::edited formula/cask fail ruby -c" >&2
-    exit 1
-  fi
-
-  git add xaea.rb Casks/xaea.rb
-  git commit --quiet -m "xaea $version (formula, cask)"
-  git push --quiet origin "$branch"
+if git diff --quiet; then
+  echo "Tap already at $version; nothing to bump."
+  exit 0
 fi
+if ! ruby -c xaea.rb >/dev/null || ! ruby -c Casks/xaea.rb >/dev/null; then
+  echo "::error::edited formula/cask fail ruby -c" >&2
+  exit 1
+fi
+
+git add xaea.rb Casks/xaea.rb
+git commit --quiet -m "xaea $version (formula, cask)"
+git push --quiet origin "$branch"
 
 # --- open the PR -------------------------------------------------------------
 
@@ -192,10 +201,5 @@ body="Bumps the \`xaea\` formula and cask to [$tag](https://github.com/$xaea_rep
 
 Edits made with \`brew bump-cask-pr\` / \`brew bump-formula-pr\`; PR opened by the xaea release workflow."
 
-open_prs=$(gh pr list --repo "$tap_repo" --head "$branch" --state open --json number --jq 'length')
-if [ "$open_prs" != "0" ]; then
-  echo "A PR for $branch is already open; leaving it alone."
-  exit 0
-fi
 gh pr create --repo "$tap_repo" --base "$tap_branch" --head "$branch" \
   --title "xaea $version (formula, cask)" --body "$body"
