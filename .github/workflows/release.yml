@@ -142,8 +142,10 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
-      GITHUB_REF_NAME: ${{ inputs.tap_tag != '' && inputs.tap_tag || github.ref_name }}
+      # Not GITHUB_REF_NAME: on a dispatch that is the branch, and overriding
+      # it here would shadow the real ref for every other tool in the job.
+      BREW_BUMP_TAG: ${{ inputs.tap_tag != '' && inputs.tap_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Open tap bump PR
-        run: scripts/brew-bump.sh
+        run: scripts/brew-bump.sh "${BREW_BUMP_TAG:-}"
