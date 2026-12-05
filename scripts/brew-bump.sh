@@ -29,9 +29,16 @@ set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN must be able to push to and open PRs in the tap repo}"
 
-tag="${1:-${GITHUB_REF_NAME:-}}"
+tag="${1:-}"
 if [ -z "$tag" ]; then
-  echo "::error::no tag: pass v.X.Y.Z as the argument or set GITHUB_REF_NAME" >&2
+  # On a tag push GITHUB_REF_NAME is the tag; on a workflow_dispatch it is the
+  # branch, so only trust it when it actually looks like a tag.
+  case "${GITHUB_REF_NAME:-}" in
+    v[0-9]*.[0-9]*.[0-9]*) tag="$GITHUB_REF_NAME" ;;
+  esac
+fi
+if [ -z "$tag" ]; then
+  echo "::error::no tag: pass v.X.Y.Z as the argument or run from a tag" >&2
   exit 1
 fi
 case "$tag" in
