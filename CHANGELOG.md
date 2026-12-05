@@ -23,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
   barriers, and allocation-lean symlink independence checks hidden behind the
   final drain), cutting ~2.3%–2.5% wall time on `--no-compress` and ~0.5–0.6 s
   CPU on compressed extraction.
+* Release binaries are ~23% smaller (2.9 MB → 2.2 MB on macOS arm64):
+  `codegen-units = 1`, `strip = "symbols"`, and `panic = "abort"` in the
+  release profile.
 
 ## 0.2.1 - 2026-11-24
 

@@ -56,6 +56,11 @@ liblzma = { version = "0.4", features = ["static"] }
 
 [profile.release]
 lto = true
+# Keep the binary small: -C strip=symbols (not debuginfo) also keeps the
+# __LINKEDIT code-signature directory intact.
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
 
 # CI runs clippy with -D warnings, so these are enforced. A deliberately
 # small subset of clippy::pedantic: the lints that catch real problems in
