@@ -11,6 +11,12 @@ use std::time::Instant;
 
 pub fn run(args: &ExtractArgs) -> Result<()> {
     args.decoder.check_available().with_exit(Exit::Usage)?;
+    if args.faithful && !cfg!(target_os = "macos") {
+        bail_exit!(
+            Exit::Usage,
+            "--faithful matches macOS's `archiveutil` (quarantine, APFS compression, symlink modes) and is only available on macOS"
+        );
+    }
     let out = args.out_dir.as_path();
     if out == Path::new("-") {
         bail_exit!(
@@ -59,6 +65,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         verify: !args.no_verify,
         decoder: args.decoder,
         compress,
+        faithful: args.faithful,
     };
     let st = extract::extract(&env, &archive.src.path, &opts).with_exit(Exit::Extraction)?;
     let secs = t0.elapsed().as_secs_f64();
@@ -74,6 +81,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
                 "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
                 "dirs": st.dirs, "files": st.files, "links": st.links,
                 "bytes": st.bytes, "compressed": st.compressed,
+                "faithful": opts.faithful, "quarantined": st.quarantined,
                 "seconds": secs, "mib_per_s": rate,
             })
         );

@@ -105,6 +105,13 @@ pub struct ExtractArgs {
     /// space (default on Linux)
     #[arg(long, overrides_with = "compress")]
     pub no_compress: bool,
+    /// Match the output of Apple's `archiveutil extractXcodeAEA` item for
+    /// item, at some cost in speed: copy the archive's quarantine
+    /// (`com.apple.quarantine`) onto everything extracted, store compressed
+    /// exactly the files Apple's extractor does, and give symlinks their
+    /// archived modes. macOS only
+    #[arg(long)]
+    pub faithful: bool,
 }
 
 #[derive(Args)]

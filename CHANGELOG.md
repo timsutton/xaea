@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Added
+
+* `extract --faithful` (macOS) matches `archiveutil extractXcodeAEA`'s output
+  item for item: the archive's `com.apple.quarantine` on every extracted item,
+  Apple's rules for which files are stored APFS-compressed, and archived symlink
+  modes. It costs about 1.5–2 s on an Xcode archive, almost all of it quarantine
+  writes.
+
 ## 0.2.2 - 2026-12-05
 
 ### Added

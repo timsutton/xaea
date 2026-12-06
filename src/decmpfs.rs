@@ -22,6 +22,10 @@
 //! * a chunk that doesn't shrink is stored as `0xFF` followed by the raw bytes;
 //! * a file whose fork would not save at least one 4 KiB block stays a plain
 //!   file (mostly `.pkg`, `.car` and PNG payloads).
+//!
+//! That last rule, and how much room each chunk's encoder gets, are xaea's
+//! own ([`Policy::Fast`]). [`Policy::Apple`] uses Apple's instead, so the
+//! same files end up compressed in the same layouts as `archiveutil`'s.
 
 use crate::prof::{self, C};
 use anyhow::{Context, Result, bail, ensure};
@@ -46,6 +50,25 @@ const TYPE_RSRC: u32 = 14;
 /// archives, images and the large `.pkg` payloads never get better, and
 /// encoding them only to decode them again is wasted CPU.
 const GIVE_UP_AFTER: u64 = 2 << 20;
+/// [`Policy::Apple`]: a fork pays when it is under this percentage of the
+/// file's bytes (`aa extract`'s rule, measured on its Xcode output).
+const APPLE_FORK_PERCENT: u64 = 93;
+
+/// Which files are stored compressed, and how their chunks are encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    /// xaea's rules, tuned for speed: a fork must save a 4 KiB block, each
+    /// chunk's encoder gets exactly the chunk's size of room, and a file that
+    /// saved under 2% of its first 2 MiB is written plain.
+    #[default]
+    Fast,
+    /// Apple's rules (`archiveutil`, `aa extract`): a fork must be under
+    /// 93% of the file's bytes and each chunk's encoder gets a whole chunk of
+    /// room (LZBITMAP needs some slack beyond its output, so the room decides
+    /// what it can encode). A file is given up on only once its fork can no
+    /// longer get under 93%.
+    Apple,
+}
 
 #[cfg(target_os = "macos")]
 mod ffi {
@@ -213,6 +236,7 @@ pub enum Outcome {
 /// `abandon` part-way). Holds one file's compressed bytes in memory, which
 /// for an Xcode tree is at most a few tens of MiB.
 pub struct Encoder {
+    policy: Policy,
     scratch: Vec<u8>,
     /// Bytes of the current chunk not yet encoded (only when a chunk spans
     /// two pushes).
@@ -232,8 +256,14 @@ impl Default for Encoder {
 }
 
 impl Encoder {
+    /// An encoder with the default [`Policy::Fast`] rules.
     pub fn new() -> Self {
+        Self::with_policy(Policy::default())
+    }
+
+    pub fn with_policy(policy: Policy) -> Self {
         Encoder {
+            policy,
             scratch: vec![0u8; scratch_size().max(1)],
             stage: Vec::with_capacity(CHUNK),
             rsrc: Vec::new(),
@@ -293,8 +323,17 @@ impl Encoder {
         }
         self.stage.extend_from_slice(data);
         let done = (self.next_chunk * CHUNK) as u64;
-        let stored = (self.rsrc.len() - (self.nchunks + 1) * 4) as u64;
-        Ok(!(done >= GIVE_UP_AFTER && stored * 50 >= done * 49))
+        let table = ((self.nchunks + 1) * 4) as u64;
+        let stored = self.rsrc.len() as u64 - table;
+        Ok(match self.policy {
+            Policy::Fast => !(done >= GIVE_UP_AFTER && stored * 50 >= done * 49),
+            // A one-chunk file may still go inline, whatever it saves.
+            // Otherwise the rest can shrink to nothing at best, so this is
+            // exact.
+            Policy::Apple => {
+                self.nchunks == 1 || (table + stored) * 100 < self.size * APPLE_FORK_PERCENT
+            }
+        })
     }
 
     fn chunk_len(&self, i: usize) -> usize {
@@ -305,29 +344,39 @@ impl Encoder {
         let i = self.next_chunk;
         let start = self.rsrc.len();
         self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(start as u32).to_le_bytes());
-        // Only an encoding shorter than the input is worth keeping, so
-        // offer exactly `src.len()` bytes of room: libcompression returns 0
-        // when the stream doesn't fit, and the raw form (1 + len) wins.
-        // Reserve `src.len() + 1` so neither the encoded chunk nor the raw
-        // fallback needs to zero-fill or reallocate.
-        self.rsrc.reserve(src.len() + 1);
+        // Fast: only an encoding shorter than the input is worth keeping,
+        // so offer exactly `src.len()` bytes of room: libcompression
+        // returns 0 when the stream doesn't fit, and the raw form (1 + len)
+        // wins. Apple: a whole chunk of room, keeping the encoding only when
+        // it is shorter than the input.
+        let room = match self.policy {
+            Policy::Fast => src.len(),
+            Policy::Apple => CHUNK,
+        };
+        // Reserve `room + 1` so neither the encoded chunk nor the raw
+        // fallback (1 + len <= 1 + room) needs to zero-fill or reallocate.
+        self.rsrc.reserve(room + 1);
         let spare = self.rsrc.spare_capacity_mut();
-        // SAFETY: `reserve(src.len() + 1)` guarantees `spare.len() >= src.len()`.
-        // `compression_encode_buffer` writes at most `src.len()` bytes and
+        // SAFETY: `reserve(room + 1)` guarantees `spare.len() >= room`.
+        // `compression_encode_buffer` writes at most `room` bytes and
         // returns the initialized byte count (or 0 on overflow).
         let n = unsafe {
             lzbitmap_encode_raw(
                 spare.as_mut_ptr().cast::<u8>(),
-                src.len(),
+                room,
                 src,
                 &mut self.scratch,
             )
         };
-        if n == 0 {
+        let keep = match self.policy {
+            Policy::Fast => n > 0,
+            Policy::Apple => n > 0 && n < src.len(),
+        };
+        if !keep {
             self.rsrc.push(RAW_MARK);
             self.rsrc.extend_from_slice(src);
         } else {
-            assert!(n <= src.len(), "LZBITMAP encoder overran output buffer");
+            assert!(n <= room, "LZBITMAP encoder overran output buffer");
             // SAFETY: `lzbitmap_encode_raw` initialized `n` bytes starting at `start`.
             unsafe { self.rsrc.set_len(start + n) };
         }
@@ -336,15 +385,15 @@ impl Encoder {
 
     /// Encode and store a complete single-piece file in one shot.
     ///
-    /// For files ≤ 4 KiB (`BLOCK`), a resource fork can never save a 4 KiB
-    /// allocation unit, so the file is either inline-compressed (type 13) or
-    /// plain: encode directly into a stack `[u8; MAX_INLINE_XATTR]` buffer
-    /// without touching `self.rsrc`. Larger single-piece files go through the
-    /// normal chunked path, but still write `data` directly on give-up instead
-    /// of decoding chunks back in [`spill`].
+    /// With [`Policy::Fast`], for files ≤ 4 KiB (`BLOCK`), a resource fork
+    /// can never save a 4 KiB allocation unit, so the file is either
+    /// inline-compressed (type 13) or plain: encode directly into a stack
+    /// `[u8; MAX_INLINE_XATTR]` buffer without touching `self.rsrc`. Other
+    /// files go through the normal chunked path, but still write `data`
+    /// directly on give-up instead of decoding chunks back in [`spill`].
     pub fn write_one_shot(&mut self, f: &File, data: &[u8]) -> Result<Outcome> {
         let size = data.len() as u64;
-        if size <= BLOCK {
+        if size <= BLOCK && self.policy == Policy::Fast {
             const MAX_INLINE_PAYLOAD: usize = MAX_INLINE_XATTR - HEADER_LEN;
             let mut x = [0u8; MAX_INLINE_XATTR];
             x[..4].copy_from_slice(b"fpmc");
@@ -425,7 +474,10 @@ impl Encoder {
             undo(f);
             return self.spill(f).map(|()| Outcome::Refused);
         }
-        let worth = (end as u64).div_ceil(BLOCK) < self.size.div_ceil(BLOCK);
+        let worth = match self.policy {
+            Policy::Fast => (end as u64).div_ceil(BLOCK) < self.size.div_ceil(BLOCK),
+            Policy::Apple => end as u64 * 100 < self.size * APPLE_FORK_PERCENT,
+        };
         if !worth {
             return self.spill(f).map(|()| Outcome::Plain);
         }
@@ -673,6 +725,105 @@ mod tests {
             assert_eq!(std::fs::read(&p).unwrap(), *body, "{name} reads back");
             let compressed = std::fs::metadata(&p).unwrap().st_flags() & libc::UF_COMPRESSED != 0;
             assert_eq!(compressed, out == Outcome::Compressed, "{name} flag");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Noise followed by text: compresses to roughly the noise's share.
+    fn mostly_noise(noise_len: usize, text_len: usize) -> Vec<u8> {
+        let mut v = noise(noise_len, 7);
+        v.extend(text(text_len));
+        v
+    }
+
+    /// The two policies disagree exactly where `archiveutil` and xaea's
+    /// fast rules do: small files that shrink under 93% without saving a
+    /// block, and files that save a block but stay over 93%.
+    #[test]
+    fn apple_policy_differs_from_fast_where_archiveutil_does() {
+        if let Err(e) = probe(&std::env::temp_dir()) {
+            eprintln!("skipping: temp volume does not support compression: {e:#}");
+            return;
+        }
+        let d = tmpdir("policy");
+        let cases: &[(&str, Vec<u8>, Outcome, Outcome)] = &[
+            // (name, body, Fast, Apple)
+            (
+                "tiny",
+                b"hi\n".to_vec(),
+                Outcome::Compressed,
+                Outcome::Compressed,
+            ),
+            (
+                "raw3567",
+                noise(3567, 2),
+                Outcome::Compressed,
+                Outcome::Compressed,
+            ),
+            ("raw3568", noise(3568, 3), Outcome::Plain, Outcome::Plain),
+            (
+                "text3900",
+                text(3900),
+                Outcome::Compressed,
+                Outcome::Compressed,
+            ),
+            // ~88% of its size, still two blocks.
+            (
+                "under93",
+                mostly_noise(6000, 1000),
+                Outcome::Plain,
+                Outcome::Compressed,
+            ),
+            // Saves blocks, but stays over 93%.
+            (
+                "over93",
+                mostly_noise(190_000, 10_000),
+                Outcome::Compressed,
+                Outcome::Plain,
+            ),
+            (
+                "text1m",
+                text(1_000_003),
+                Outcome::Compressed,
+                Outcome::Compressed,
+            ),
+            ("noise5m", noise(5 << 20, 6), Outcome::Plain, Outcome::Plain),
+        ];
+        for (policy, pick) in [(Policy::Fast, 0), (Policy::Apple, 1)] {
+            let mut enc = Encoder::with_policy(policy);
+            for (name, body, fast, apple) in cases {
+                let expect = [fast, apple][pick];
+                // One shot, then streamed in uneven pushes.
+                for pieces in [1, 3] {
+                    let p = d.join(format!("{name}-{policy:?}-{pieces}"));
+                    let f = File::create(&p).unwrap();
+                    let out = if pieces == 1 {
+                        enc.write_one_shot(&f, body).unwrap()
+                    } else {
+                        enc.begin(body.len() as u64);
+                        let mut plain = false;
+                        let mut off = 0;
+                        for c in body.chunks(body.len().div_ceil(pieces)) {
+                            if plain {
+                                f.write_all_at(c, off as u64).unwrap();
+                            } else if !enc.push(c).unwrap() {
+                                enc.spill(&f).unwrap();
+                                plain = true;
+                            }
+                            off += c.len();
+                        }
+                        if plain {
+                            Outcome::Plain
+                        } else {
+                            enc.finish(&f).unwrap()
+                        }
+                    };
+                    drop(f);
+                    let what = format!("{name} {policy:?} in {pieces}");
+                    assert_eq!(out, *expect, "{what} outcome");
+                    assert_eq!(std::fs::read(&p).unwrap(), *body, "{what} reads back");
+                }
+            }
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

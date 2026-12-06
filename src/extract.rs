@@ -50,6 +50,7 @@
 pub(crate) mod decode;
 mod links;
 pub(crate) mod paths;
+mod quarantine;
 mod sink;
 mod status;
 mod writer;
@@ -62,6 +63,7 @@ use crate::prof::{self, C, K};
 use crate::xz::XzDecoder;
 use anyhow::{Context, Result, ensure};
 use decode::{SegInfo, decode_segment};
+use quarantine::Quarantine;
 use sink::DispatchSink;
 use status::Progress;
 use std::collections::HashMap;
@@ -82,6 +84,9 @@ pub struct Stats {
     /// Files were written with transparent compression (`--compress` and a
     /// volume that supports it).
     pub compressed: bool,
+    /// Items were given the archive's quarantine (`--faithful` and a
+    /// quarantined archive).
+    pub quarantined: bool,
 }
 
 /// Upper bound for the default `--readahead` (decoded segments buffered
@@ -159,6 +164,18 @@ pub struct Opts {
     /// as Apple's extractor does. Already resolved against the output
     /// volume by [`resolve_compress`].
     pub compress: bool,
+    /// Match `archiveutil extractXcodeAEA`'s output: the archive's
+    /// quarantine on every item, Apple's rules for which files to store
+    /// compressed, and symlink modes (macOS only).
+    pub faithful: bool,
+}
+
+/// What `--faithful` adds to the writers' work, shared by all of them.
+struct Faithful {
+    /// The archive's quarantine, when it has one.
+    quarantine: Option<Quarantine>,
+    /// Mode a new symlink gets under the umask; any other gets `lchmod`.
+    link_default: u32,
 }
 
 /// Whether to store files compressed. Either way, a volume that can't hold
@@ -280,6 +297,14 @@ fn extract_body(
 
     // Writers: per-writer ordered channels.
     let (file_default, dir_default) = writer::create_defaults();
+    let faithful = (opts.faithful && !opts.dry).then(|| {
+        Arc::new(Faithful {
+            // The file the segments are read from: for standard input that
+            // is the spool, which (like the stream) carries no quarantine.
+            quarantine: Quarantine::of_archive(src),
+            link_default: dir_default,
+        })
+    });
     let nw = opts.writers.max(1);
     let (wtx, wrx): (Vec<SyncSender<Work>>, Vec<Receiver<Work>>) = (0..nw)
         .map(|_| sync_channel::<Work>(prof::depth("XAEA_WQ", 32)))
@@ -292,7 +317,7 @@ fn extract_body(
         .map(|(i, rx)| {
             let root = opts.out.clone();
             let load = load.clone().map(|l| (l, i));
-            let writer = Writer::new(root, file_default, compress, nw, load);
+            let writer = Writer::new(root, file_default, compress, nw, load, faithful.clone());
             thread::spawn(move || writer.run(&rx))
         })
         .collect();
@@ -365,7 +390,7 @@ fn extract_body(
     // (e.g. the link pass refusing a traversal), so hold it until the
     // writers are joined and report theirs first.
     let tail = sink.final_pass(dir_default);
-    let st = sink.into_stats(); // closes writer channels; writers flush and exit
+    let mut st = sink.into_stats(); // closes writer channels; writers flush and exit
 
     let mut first_err: Option<anyhow::Error> = None;
     let mut refused = 0;
@@ -397,6 +422,15 @@ fn extract_body(
         eprintln!(
             "warning: the volume refused compression for {refused} files; they were written uncompressed"
         );
+    }
+    if let Some(q) = faithful.as_ref().and_then(|f| f.quarantine.as_ref()) {
+        st.quarantined = true;
+        let n = q.refused();
+        if n > 0 {
+            eprintln!(
+                "warning: the volume refused the quarantine attribute for {n} items; they are not quarantined"
+            );
+        }
     }
     match first_err {
         Some(e) => Err(e),

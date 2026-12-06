@@ -44,6 +44,8 @@ pub enum C {
     /// Parser: waiting on the per-writer drain barrier.
     WFlush,
     WLink,
+    /// Writer: quarantining a file (`--faithful`).
+    WQuarantine,
     WDirmode,
 }
 
@@ -122,7 +124,7 @@ mod on {
         eprintln!(
             "[prof] writers (s, summed over threads): idle {:.2}  mkdir {:.2}  open {:.2} ({} opens, \
              mkdir-p fallback {:.2})  close {:.2}  fchmod {:.2}  pwrite {:.2} ({} calls, {:.2} GiB)  \
-             compress {:.2}  store {:.2}  linkpass {:.2}  dirmodes {:.2}; drain barrier {:.2}",
+             compress {:.2}  store {:.2}  quarantine {:.2}  linkpass {:.2}  dirmodes {:.2}; drain barrier {:.2}",
             secs(WRecv),
             secs(WMkdir),
             secs(WOpen),
@@ -135,6 +137,7 @@ mod on {
             n(K::PwriteBytes) as f64 / (1u64 << 30) as f64,
             secs(WCompress),
             secs(WStore),
+            secs(WQuarantine),
             secs(WLink),
             secs(WDirmode),
             secs(WFlush)

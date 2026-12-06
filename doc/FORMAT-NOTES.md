@@ -151,7 +151,7 @@ the `com.apple.decmpfs` xattr, read with `XATTR_SHOWCOMPRESSION`):
 |---|---|---|
 | decmpfs **type 13** (LZBITMAP, inline in the xattr) | 88,006 | whole file in the xattr, no data blocks |
 | decmpfs **type 14** (LZBITMAP, resource fork) | 37,881 | 64 KiB chunks |
-| plain | 318 | 1 empty file plus files that don't shrink by a block (`.pkg`, `.car`, PNGs): 718 MB |
+| plain | 318 | 1 empty file plus files whose fork isn't under 93% of their size (`.pkg`, `.car`, PNGs): 718 MB |
 
 The details below were all checked against that tree and by writing files
 by hand and reading them back through the kernel (`src/decmpfs.rs`):
@@ -181,3 +181,33 @@ by hand and reading them back through the kernel (`src/decmpfs.rs`):
 * **Gotcha:** the kernel checks xattr writes against the *file's mode*, not
   the fd's open mode, so a 0444 file refuses `fsetxattr` with EACCES even on
   a writable fd. Apply the mode after storing.
+* **Which files Apple compresses:** a one-chunk file goes inline whenever it
+  fits; otherwise a fork is used only when it is under **93%** of the file's
+  bytes (`fork * 100 < size * 93`, the fork's offset table included), else
+  the file stays plain. Each chunk's encoder gets a whole 64 KiB of output
+  room, and the encoding is kept when it is shorter than the chunk:
+  LZBITMAP needs slack beyond its output, so with exactly the chunk's size
+  of room it fails on some chunks Apple stores encoded (7 PDFs of ~3.8 KiB
+  that go inline). xaea's default instead keeps a fork only when it saves a
+  4 KiB block, which leaves 1,044 small files plain that Apple compresses
+  and compresses 68 that Apple leaves plain, for about the same disk use.
+  `--faithful` uses Apple's rules: every file's layout then matches.
+
+## Other metadata `archiveutil` writes
+
+Compared item by item (type, mode, flags, size, every xattr) against
+`archiveutil extractXcodeAEA`'s Xcode 27.3 b2 tree; `--faithful` closes each
+difference:
+
+* **Quarantine:** every item the archive names gets `com.apple.quarantine`,
+  with the archive's own flags, agent and event UUID. The time field is the
+  write time for files and symlinks, and `00000000` for directories. The
+  directory extracted into is left alone.
+* **Symlink modes:** 9 links (`usr/include/arpa/nameser.h` in each SDK) are
+  `0644` in the archive, and `archiveutil` gives them that mode. Links
+  otherwise get the umask's `0755`.
+* Neither tool restores times (the stream has no `MTM`), owners, or special
+  mode bits (Xcode has none; xaea always strips them). Groups differed in
+  this comparison only by location: `archiveutil`'s items were `staff`,
+  xaea's inherited the extraction directory's group (`wheel` under
+  `/private/tmp`).
