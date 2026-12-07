@@ -3,6 +3,14 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Fixed
+
+* End `SIGINFO` (Ctrl-T) / `SIGUSR1` progress reports with a newline instead of
+  overwriting in place, preventing the macOS/BSD kernel `load:` line from
+  interleaving with the previous status line.
+
 ## 0.2.2 - 2026-12-05
 
 ### Added
