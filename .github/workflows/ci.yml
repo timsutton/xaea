@@ -13,9 +13,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Single source of truth for the compiler across every workflow. Pinned so
-  # fmt/clippy/test results don't shift under CI when Rust releases; bump
-  # deliberately alongside `rust-version` in Cargo.toml. Renovate tracks the
-  # action digest here, not this value — see the note in perf.yml.
+  # fmt/clippy/test results don't shift under CI when Rust releases. Renovate
+  # proposes bumps for this value via the regex manager in renovate.json, and
+  # tracks the action digests too; review minor bumps against `rust-version`
+  # in Cargo.toml before merging.
   RUST_VERSION: 1.100.0
 
 jobs:
