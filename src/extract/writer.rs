@@ -1,7 +1,7 @@
 //! Writer threads: they execute every filesystem syscall of the stream
 //! phase, and the final link and directory-mode passes.
 
-use super::links::{Link, link_pass};
+use super::links::{Link, LinkPolicy, link_pass};
 use crate::aa::Piece;
 use crate::decmpfs;
 use crate::prof::{self, C, K};
@@ -200,6 +200,8 @@ pub(super) struct Writer {
     /// The shared load table and this writer's slot in it, when the
     /// parser balances by load.
     load: Option<(Load, usize)>,
+    /// Faithful-extraction policy (quarantine + link modes), when `--faithful`.
+    faithful: Option<crate::extract::Faithful>,
 }
 
 impl Writer {
@@ -209,6 +211,7 @@ impl Writer {
         compress: bool,
         link_workers: usize,
         load: Option<(Load, usize)>,
+        faithful: Option<crate::extract::Faithful>,
     ) -> Self {
         Writer {
             root,
@@ -218,7 +221,14 @@ impl Writer {
             enc: compress.then(decmpfs::Encoder::new),
             refused: 0,
             load,
+            faithful,
         }
+    }
+
+    /// The archive's `com.apple.quarantine` value to copy onto created
+    /// items, when `--faithful` is on and the archive carried one.
+    fn faithful_quarantine(&self) -> Option<&[u8]> {
+        self.faithful.as_ref().and_then(|f| f.quarantine.as_deref())
     }
 
     /// Execute work until the channel closes. Returns how many files the
@@ -243,22 +253,41 @@ impl Writer {
                 // do just that when it succeeds, but it is the fallback for
                 // the rare cases (parent not created yet, or a file writer
                 // already made this dir on demand: EEXIST + stat).
-                prof::time(C::WMkdir, || {
+                prof::time(C::WMkdir, || -> Result<()> {
                     if std::fs::create_dir(&full).is_err() {
                         std::fs::create_dir_all(&full)
                             .with_context(|| format!("mkdir {}", full.display()))?;
                     }
                     Ok(())
-                })
+                })?;
+                // Faithful: copy the archive's quarantine onto the directory
+                // (best-effort; the destination root itself is left alone, as
+                // `aa extract` does for an `.aea`).
+                if let Some(value) = self.faithful_quarantine() {
+                    let _ = crate::quarantine::set_quarantine(&full, value);
+                }
+                Ok(())
             }
             Work::Flush(ack) => {
                 self.close_file()?; // finish the open file before acknowledging
                 let _ = ack.send(());
                 Ok(())
             }
-            Work::LinkPass(links, independent) => prof::time(C::WLink, || {
-                link_pass(&self.root, &links, self.link_workers, independent)
-            }),
+            Work::LinkPass(links, independent) => {
+                let policy = match &self.faithful {
+                    Some(f) => LinkPolicy {
+                        quarantine: f.quarantine.clone(),
+                        restore_link_modes: f.restore_link_modes,
+                    },
+                    None => LinkPolicy {
+                        quarantine: None,
+                        restore_link_modes: false,
+                    },
+                };
+                prof::time(C::WLink, || {
+                    link_pass(&self.root, &links, self.link_workers, independent, &policy)
+                })
+            }
             Work::DirModes(modes) => prof::time(C::WDirmode, || {
                 for (path, mode) in modes {
                     let full = self.root.join(path);
@@ -338,6 +367,13 @@ impl Writer {
         // Skip fchmod when open(2) already produced the mode via the
         // umask default — see create_defaults() for the rationale.
         let chmod = (mode != self.file_default).then_some(mode);
+        // Faithful: copy the archive's quarantine onto the file while it is
+        // still writable (its umask-default mode), *before* any chmod to a
+        // read-only mode: the kernel refuses xattr writes on a 0444 file,
+        // so the order is load-bearing. Best-effort.
+        if let Some(value) = self.faithful_quarantine() {
+            let _ = crate::quarantine::set_quarantine(&full, value);
+        }
         if !compressing && let Some(mode) = chmod {
             prof::time(C::WFchmod, || {
                 f.set_permissions(std::fs::Permissions::from_mode(mode))
@@ -367,6 +403,12 @@ impl Writer {
         let f = self.open_file(&full)?;
         let bytes = piece.bytes();
         let chmod = (mode != self.file_default).then_some(mode);
+        // Faithful: copy the archive's quarantine onto the file while it is
+        // still writable, *before* any chmod to a read-only mode (the kernel
+        // refuses xattr writes on a 0444 file). Best-effort.
+        if let Some(value) = self.faithful_quarantine() {
+            let _ = crate::quarantine::set_quarantine(&full, value);
+        }
         if !bytes.is_empty()
             && let Some(e) = self.enc.as_mut()
         {
@@ -464,6 +506,9 @@ impl Writer {
             })
             .with_context(|| format!("fchmod {}", o.path.display()))?;
         }
+        // The faithful quarantine attribute was applied in `open()`, before
+        // the (possibly deferred) mode above, so a read-only file already
+        // accepted the xattr write; nothing more to do here.
         prof::time(C::WClose, || drop(o));
         Ok(())
     }

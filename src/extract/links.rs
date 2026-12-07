@@ -8,8 +8,33 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// One deferred link record: its (clamped) path and its verbatim target.
-pub(super) type Link = (Box<Path>, Box<str>);
+/// The faithful-extraction policy handed to [`create_link`]: the archive's
+/// `com.apple.quarantine` value (when present) and whether to restore each
+/// link's archived mode. `None` means no faithful work — the default path.
+#[derive(Clone)]
+pub(super) struct LinkPolicy {
+    pub quarantine: Option<Vec<u8>>,
+    pub restore_link_modes: bool,
+}
+
+impl LinkPolicy {
+    /// The quarantine bytes to apply, if any.
+    fn quarantine(&self) -> Option<&[u8]> {
+        self.quarantine.as_deref()
+    }
+    /// The mode to `lchmod` a link to, if faithful mode is on.
+    fn mode(&self, m: u32) -> Option<u32> {
+        self.restore_link_modes.then_some(m)
+    }
+}
+
+/// One deferred link record: its (clamped) path, its verbatim target, and
+/// the archived permission bits to restore under `--faithful` (the low 12
+/// bits of the record's `MOD`, setuid/setgid/sticky already stripped by the
+/// sink). The mode is carried even when `--faithful` is off so the link
+/// pass can skip the `lchmod` entirely; it is only *applied* when the
+/// writer holds a faithful policy.
+pub(super) type Link = (Box<Path>, Box<str>, u32);
 
 /// Below this many links the final pass stays on one thread. A `symlink(2)`
 /// on APFS costs tens of microseconds, so on a short pass thread spawn and
@@ -62,11 +87,12 @@ pub(super) fn link_pass(
     links: &[Link],
     workers: usize,
     independent: bool,
+    policy: &LinkPolicy,
 ) -> Result<()> {
     if links.len() >= LINK_PAR_MIN && workers > 1 && independent {
-        link_pass_par(root, links, workers)
+        link_pass_par(root, links, workers, policy)
     } else {
-        link_pass_seq(root, links)
+        link_pass_seq(root, links, policy)
     }
 }
 
@@ -86,7 +112,7 @@ pub(super) fn link_pass(
 /// comes first) and it is *not* a verdict on the archive: false means "run
 /// the sequential pass", which still applies the guard exactly as written.
 pub(super) fn links_are_independent(links: &[Link]) -> bool {
-    let lowered: Vec<String> = links.iter().map(|(p, _)| lowered_path(p)).collect();
+    let lowered: Vec<String> = links.iter().map(|(p, ..)| lowered_path(p)).collect();
     let mut all: HashSet<&str> = HashSet::with_capacity(links.len());
     for s in &lowered {
         if !all.insert(s.as_str()) {
@@ -110,7 +136,21 @@ pub(super) fn links_are_independent(links: &[Link]) -> bool {
 /// syscall here (it used to be mkdir + stat + unlink + symlink) is pure wall
 /// time. Shared by both passes so their occupant and missing-parent
 /// behaviour cannot drift apart.
-fn create_link(root: &Path, path: &Path, target: &str) -> Result<()> {
+///
+/// When `quarantine` is `Some`, the archive's `com.apple.quarantine` value
+/// is copied onto the link itself (`setxattr` with `XATTR_NOFOLLOW`) best-
+/// effort, and
+/// when `mode` is `Some` the link is `lchmod`'d to the archived permission
+/// bits. Both are opt-in (`--faithful`) and best-effort: a failure is
+/// ignored, matching how the compression path treats a volume that refuses
+/// xattrs.
+fn create_link(
+    root: &Path,
+    path: &Path,
+    target: &str,
+    quarantine: Option<&[u8]>,
+    mode: Option<u32>,
+) -> Result<()> {
     let full = root.join(path);
     let mut r = symlink(target, &full);
     if matches!(&r, Err(e) if e.kind() == ErrorKind::NotFound) {
@@ -132,14 +172,41 @@ fn create_link(root: &Path, path: &Path, target: &str) -> Result<()> {
         }
         r = symlink(target, &full);
     }
-    r.with_context(|| format!("symlink {} -> {}", full.display(), target))
+    r.with_context(|| format!("symlink {} -> {}", full.display(), target))?;
+    if let Some(value) = quarantine {
+        let _ = crate::quarantine::set_quarantine(&full, value);
+    }
+    if let Some(mode) = mode {
+        // `lchmod(2)`: chmod a symlink itself, not its target. `std::fs` has
+        // no portable lchmod, so this is the direct syscall (best-effort).
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            // `lchmod` wants a NUL-terminated path; a Rust `Path` has no
+            // trailing NUL, so build one (best-effort: skip an interior NUL).
+            if let Ok(cpath) = CString::new(full.as_os_str().as_bytes()) {
+                // SAFETY: `cpath` is NUL-terminated; mode is a plain
+                // permission word.
+                unsafe {
+                    libc::lchmod(cpath.as_ptr(), mode as libc::mode_t);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux has no lchmod; the mode is left at the symlink(2) default.
+            let _ = mode;
+        }
+    }
+    Ok(())
 }
 
 /// The original pass: guard each link against the links created before it,
 /// then create it, in stream order, on this thread.
-fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
+fn link_pass_seq(root: &Path, links: &[Link], policy: &LinkPolicy) -> Result<()> {
     let mut created: HashSet<String> = HashSet::new();
-    for (path, target) in links {
+    for (path, target, mode) in links {
         let whole = lowered_path(path);
         for (i, b) in whole.bytes().enumerate() {
             if b == b'/' && created.contains(&whole[..i]) {
@@ -150,7 +217,7 @@ fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
                 );
             }
         }
-        create_link(root, path, target)?;
+        create_link(root, path, target, policy.quarantine(), policy.mode(*mode))?;
         created.insert(whole);
     }
     Ok(())
@@ -166,10 +233,10 @@ fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
 /// pass would not have reached (the ones already in flight when the first
 /// failure lands); the extraction aborts either way, and every link created
 /// here is inside the tree and traverses no other link.
-fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
+fn link_pass_par(root: &Path, links: &[Link], workers: usize, policy: &LinkPolicy) -> Result<()> {
     let workers = workers.min(LINK_PAR_MAX).min(links.len()).max(1);
     if workers == 1 {
-        return link_pass_seq(root, links);
+        return link_pass_seq(root, links, policy);
     }
     let next = AtomicUsize::new(0);
     // The first failure wins; the others stop at their next pull.
@@ -180,10 +247,12 @@ fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
         for _ in 0..workers {
             s.spawn(|| {
                 while first_err.get().is_none() {
-                    let Some((path, target)) = links.get(next.fetch_add(1, Relaxed)) else {
+                    let Some((path, target, mode)) = links.get(next.fetch_add(1, Relaxed)) else {
                         break;
                     };
-                    if let Err(e) = create_link(root, path, target) {
+                    if let Err(e) =
+                        create_link(root, path, target, policy.quarantine(), policy.mode(*mode))
+                    {
                         let _ = first_err.set(e);
                     }
                 }
@@ -206,7 +275,17 @@ mod tests {
         std::fs::create_dir_all(root.join("d")).unwrap();
         std::fs::write(root.join("d/occupied"), b"x").unwrap();
         std::fs::create_dir(root.join("d/isdir")).unwrap();
-        let l = |p: &str, t: &str| (PathBuf::from(p).into_boxed_path(), Box::<str>::from(t));
+        let l = |p: &str, t: &str| {
+            (
+                PathBuf::from(p).into_boxed_path(),
+                Box::<str>::from(t),
+                0o755u32,
+            )
+        };
+        let policy = LinkPolicy {
+            quarantine: None,
+            restore_link_modes: false,
+        };
 
         // Fast path, missing parent, and a file occupying the name.
         let ok_links = [
@@ -214,7 +293,14 @@ mod tests {
             l("new/deeper/link", "t2"),
             l("d/occupied", "t3"),
         ];
-        link_pass(&root, &ok_links, 6, links_are_independent(&ok_links)).unwrap();
+        link_pass(
+            &root,
+            &ok_links,
+            6,
+            links_are_independent(&ok_links),
+            &policy,
+        )
+        .unwrap();
         for (p, t) in [
             ("d/plain", "t1"),
             ("new/deeper/link", "t2"),
@@ -225,12 +311,12 @@ mod tests {
 
         // A real directory in the way is refused, not replaced.
         let isdir = [l("d/isdir", "t4")];
-        assert!(link_pass(&root, &isdir, 6, links_are_independent(&isdir)).is_err());
+        assert!(link_pass(&root, &isdir, 6, links_are_independent(&isdir), &policy).is_err());
         assert!(root.join("d/isdir").is_dir());
 
         // Traversing a symlink created earlier in the same pass is refused.
         let trav = [l("x", "."), l("x/y", "t5")];
-        assert!(link_pass(&root, &trav, 6, links_are_independent(&trav)).is_err());
+        assert!(link_pass(&root, &trav, 6, links_are_independent(&trav), &policy).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -301,7 +387,13 @@ mod tests {
 
     fn spec_to_records(spec: &[(PathBuf, String)]) -> Vec<Link> {
         spec.iter()
-            .map(|(p, t)| (p.clone().into_boxed_path(), Box::<str>::from(t.as_str())))
+            .map(|(p, t)| {
+                (
+                    p.clone().into_boxed_path(),
+                    Box::<str>::from(t.as_str()),
+                    0o755u32,
+                )
+            })
             .collect()
     }
 
@@ -329,8 +421,12 @@ mod tests {
         let b = fresh_root("par");
         seed_data_phase(&a);
         seed_data_phase(&b);
-        link_pass_seq(&a, &recs).unwrap();
-        link_pass(&b, &recs, 8, links_are_independent(&recs)).unwrap();
+        let policy = LinkPolicy {
+            quarantine: None,
+            restore_link_modes: false,
+        };
+        link_pass_seq(&a, &recs, &policy).unwrap();
+        link_pass(&b, &recs, 8, links_are_independent(&recs), &policy).unwrap();
         let (sa, sb) = (snapshot(&a), snapshot(&b));
         assert_eq!(sa.len(), sb.len());
         let diff: Vec<_> = sa.iter().zip(&sb).filter(|(x, y)| x != y).collect();
@@ -351,7 +447,11 @@ mod tests {
         assert!(!links_are_independent(&recs));
         let root = fresh_root("nested");
         seed_data_phase(&root);
-        let err = link_pass(&root, &recs, 8, links_are_independent(&recs))
+        let policy = LinkPolicy {
+            quarantine: None,
+            restore_link_modes: false,
+        };
+        let err = link_pass(&root, &recs, 8, links_are_independent(&recs), &policy)
             .unwrap_err()
             .to_string();
         assert!(
@@ -363,7 +463,13 @@ mod tests {
 
     #[test]
     fn independence_test_details() {
-        let l = |p: &str| (PathBuf::from(p).into_boxed_path(), Box::<str>::from("t"));
+        let l = |p: &str| {
+            (
+                PathBuf::from(p).into_boxed_path(),
+                Box::<str>::from("t"),
+                0o755u32,
+            )
+        };
         let recs = |v: &[&str]| -> Vec<Link> { v.iter().map(|p| l(p)).collect() };
         // `a` is an ancestor of `a/b2`, so this list is *not* independent.
         assert!(!links_are_independent(&recs(&["a", "b", "a/b2"])));
@@ -397,9 +503,21 @@ mod tests {
             let root = fresh_root("caseguard");
             let recs: Vec<Link> = [parent, child]
                 .iter()
-                .map(|p| (PathBuf::from(p).into_boxed_path(), Box::<str>::from("..")))
+                .map(|p| {
+                    (
+                        PathBuf::from(p).into_boxed_path(),
+                        Box::<str>::from(".."),
+                        0o755u32,
+                    )
+                })
                 .collect();
-            let err = link_pass_seq(&root, &recs).unwrap_err().to_string();
+            let policy = LinkPolicy {
+                quarantine: None,
+                restore_link_modes: false,
+            };
+            let err = link_pass_seq(&root, &recs, &policy)
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("traverses archive-created symlink"),
                 "{parent} + {child}: {err}"
@@ -412,6 +530,65 @@ mod tests {
         }
     }
 
+    /// Under `--faithful` the link pass copies the archive's quarantine onto
+    /// each link itself (`setxattr`, no-follow — so a dangling or escaping
+    /// link is still tagged, its target untouched) and `lchmod`s it to the
+    /// archived mode. The default path does neither.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn faithful_link_pass_tags_and_chmods() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_of =
+            |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        let read_q = |p: &Path| crate::quarantine::read_archive_quarantine(p);
+        let value = b"0081;6afeeeaf;Safari;XAEA-FAITHFUL-TEST";
+        // 0600 is never a symlink(2) default (those keep the execute bits),
+        // so landing on it proves `lchmod` ran rather than the umask default.
+        let recs: Vec<Link> = ["a", "b", "c"]
+            .iter()
+            .map(|p| {
+                (
+                    PathBuf::from(*p).into_boxed_path(),
+                    Box::<str>::from("tgt"),
+                    0o600u32,
+                )
+            })
+            .collect();
+
+        // Faithful: tagged on the link itself and chmod'd to 0600.
+        let root = fresh_root("faithful");
+        let policy = LinkPolicy {
+            quarantine: Some(value.to_vec()),
+            restore_link_modes: true,
+        };
+        link_pass(&root, &recs, 1, links_are_independent(&recs), &policy).unwrap();
+        for p in ["a", "b", "c"] {
+            let full = root.join(p);
+            assert_eq!(mode_of(&full), 0o600, "mode of {p}");
+            assert_eq!(
+                read_q(&full).as_deref(),
+                Some(&value[..]),
+                "quarantine of {p}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Default path: no attribute, mode left at the symlink(2) default.
+        let root = fresh_root("plain");
+        let policy = LinkPolicy {
+            quarantine: None,
+            restore_link_modes: false,
+        };
+        link_pass(&root, &recs, 1, links_are_independent(&recs), &policy).unwrap();
+        for p in ["a", "b", "c"] {
+            let full = root.join(p);
+            assert_ne!(mode_of(&full), 0o600, "mode of {p} left at default");
+            assert_eq!(read_q(&full), None, "no quarantine on {p}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Repeatable scaling signal for the final pass. Ignored by default
     /// because it is a benchmark, not an assertion:
     /// `cargo test --release -- --ignored --nocapture link_pass_scaling`
@@ -420,14 +597,18 @@ mod tests {
     fn link_pass_scaling() {
         let spec = big_link_spec(12_000);
         let recs = spec_to_records(&spec);
+        let policy = LinkPolicy {
+            quarantine: None,
+            restore_link_modes: false,
+        };
         for workers in [1usize, 2, 4, 6, 8, 12, 16] {
             let root = fresh_root("scale");
             seed_data_phase(&root);
             let t = Instant::now();
             if workers == 1 {
-                link_pass_seq(&root, &recs).unwrap();
+                link_pass_seq(&root, &recs, &policy).unwrap();
             } else {
-                link_pass(&root, &recs, workers, links_are_independent(&recs)).unwrap();
+                link_pass(&root, &recs, workers, links_are_independent(&recs), &policy).unwrap();
             }
             let dt = t.elapsed().as_secs_f64();
             println!(
