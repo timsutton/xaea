@@ -13,13 +13,15 @@
 //! quarantine attribute, so the default extraction path is untouched.
 
 #[cfg(target_os = "macos")]
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// The Gatekeeper quarantine extended attribute.
-pub const QUARANTINE_XATTR: &[u8] = b"com.apple.quarantine";
+/// The Gatekeeper quarantine extended attribute, as a NUL-terminated C
+/// string for the `*xattr` calls below.
+#[cfg(target_os = "macos")]
+pub const QUARANTINE_XATTR: &CStr = c"com.apple.quarantine";
 
 // macOS has no `lgetxattr`/`lsetxattr` in libc or libsystem — the kernel
 // exposes only the path-based `getxattr`/`setxattr`, whose `XATTR_NOFOLLOW`
@@ -50,21 +52,25 @@ unsafe extern "C" {
 
 /// Read the archive file's `com.apple.quarantine` value, if it has one.
 ///
-/// Returns `Ok(None)` when the attribute is absent (the common case for a
-/// freshly downloaded or server-fetched archive), `Ok(Some(bytes))` with the
-/// verbatim value, or `Err` only on an unexpected system failure. A volume
-/// or file that doesn't support extended attributes is treated as "no
+/// Returns `None` when the attribute is absent or cannot be read — the
+/// common case for a freshly downloaded or server-fetched archive, and also
+/// for a volume or file that doesn't carry extended attributes. Faithful
+/// extraction is best-effort, so any failure to read is treated as "no
 /// attribute" rather than an error.
-pub fn read_archive_quarantine(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub fn read_archive_quarantine(path: &Path) -> Option<Vec<u8>> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `path`'s bytes are valid for its length; `name` points at
-        // the NUL-terminated QUARANTINE_XATTR; XATTR_NOFOLLOW reads the file
-        // itself, not a symlink target.
+        // A Rust `Path` is a byte string with no trailing NUL, so it cannot
+        // be handed to `getxattr` directly; build a NUL-terminated copy.
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return None;
+        };
+        // SAFETY: `cpath` and `QUARANTINE_XATTR` are NUL-terminated;
+        // XATTR_NOFOLLOW reads the file itself, not a symlink target.
         let n = unsafe {
             getxattr(
-                path.as_os_str().as_bytes().as_ptr().cast(),
-                QUARANTINE_XATTR.as_ptr().cast(),
+                cpath.as_ptr(),
+                QUARANTINE_XATTR.as_ptr(),
                 std::ptr::null_mut(),
                 0,
                 0,
@@ -72,20 +78,15 @@ pub fn read_archive_quarantine(path: &Path) -> std::io::Result<Option<Vec<u8>>> 
             )
         };
         if n < 0 {
-            let e = std::io::Error::last_os_error();
             // Absent, or the volume/file doesn't carry xattrs at all.
-            return match e.kind() {
-                std::io::ErrorKind::NotFound => Ok(None),
-                _ if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(None),
-                _ => Err(e),
-            };
+            return None;
         }
         let mut buf = vec![0u8; n as usize];
         // SAFETY: as above, plus `buf` is valid for `buf.len()` bytes.
         let got = unsafe {
             getxattr(
-                path.as_os_str().as_bytes().as_ptr().cast(),
-                QUARANTINE_XATTR.as_ptr().cast(),
+                cpath.as_ptr(),
+                QUARANTINE_XATTR.as_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 0,
@@ -93,15 +94,15 @@ pub fn read_archive_quarantine(path: &Path) -> std::io::Result<Option<Vec<u8>>> 
             )
         };
         if got < 0 {
-            return Err(std::io::Error::last_os_error());
+            return None;
         }
         buf.truncate(got as usize);
-        Ok(Some(buf))
+        Some(buf)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = path;
-        Ok(None)
+        None
     }
 }
 
@@ -119,16 +120,18 @@ pub fn read_archive_quarantine(path: &Path) -> std::io::Result<Option<Vec<u8>>> 
 pub fn set_quarantine(path: &Path, value: &[u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Ok(name) = CString::new(QUARANTINE_XATTR) else {
+        // A Rust `Path` is a byte string with no trailing NUL, so it cannot
+        // be handed to `setxattr` directly; build a NUL-terminated copy.
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
-        // SAFETY: `name` is NUL-terminated; `path`'s bytes are valid for its
-        // length; `value` is valid for its length; XATTR_NOFOLLOW targets the
-        // link itself rather than its target.
+        // SAFETY: `cpath` and `QUARANTINE_XATTR` are NUL-terminated; `value`
+        // is valid for its length; XATTR_NOFOLLOW targets the link itself
+        // rather than its target.
         let r = unsafe {
             setxattr(
-                path.as_os_str().as_bytes().as_ptr().cast(),
-                name.as_ptr(),
+                cpath.as_ptr(),
+                QUARANTINE_XATTR.as_ptr(),
                 value.as_ptr().cast(),
                 value.len(),
                 0,
@@ -144,14 +147,9 @@ pub fn set_quarantine(path: &Path, value: &[u8]) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-
-    /// The attribute value currently on `path`, or `None` if it has none.
-    fn read(path: &Path) -> Option<Vec<u8>> {
-        read_archive_quarantine(path).ok().flatten()
-    }
 
     #[test]
     fn read_and_set_quarantine_roundtrip() {
@@ -162,7 +160,7 @@ mod tests {
         std::fs::write(&p, b"x").unwrap();
         let value = b"0081;6afeeeaf;Chrome;TEST";
         assert!(set_quarantine(&p, value));
-        assert_eq!(read(&p).as_deref(), Some(&value[..]));
+        assert_eq!(read_archive_quarantine(&p).as_deref(), Some(&value[..]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -174,7 +172,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("f");
         std::fs::write(&p, b"x").unwrap();
-        assert_eq!(read(&p), None);
+        assert_eq!(read_archive_quarantine(&p), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -181,14 +181,16 @@ fn create_link(
         // no portable lchmod, so this is the direct syscall (best-effort).
         #[cfg(target_os = "macos")]
         {
+            use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
-            // SAFETY: `full`'s bytes are valid for its length; mode is a
-            // plain permission word.
-            unsafe {
-                libc::lchmod(
-                    full.as_os_str().as_bytes().as_ptr().cast(),
-                    mode as libc::mode_t,
-                );
+            // `lchmod` wants a NUL-terminated path; a Rust `Path` has no
+            // trailing NUL, so build one (best-effort: skip an interior NUL).
+            if let Ok(cpath) = CString::new(full.as_os_str().as_bytes()) {
+                // SAFETY: `cpath` is NUL-terminated; mode is a plain
+                // permission word.
+                unsafe {
+                    libc::lchmod(cpath.as_ptr(), mode as libc::mode_t);
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -539,7 +541,7 @@ mod tests {
 
         let mode_of =
             |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
-        let read_q = |p: &Path| crate::quarantine::read_archive_quarantine(p).ok().flatten();
+        let read_q = |p: &Path| crate::quarantine::read_archive_quarantine(p);
         let value = b"0081;6afeeeaf;Safari;XAEA-FAITHFUL-TEST";
         // 0600 is never a symlink(2) default (those keep the execute bits),
         // so landing on it proves `lchmod` ran rather than the umask default.

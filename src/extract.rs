@@ -186,9 +186,7 @@ impl Faithful {
     /// the archive carries no such attribute, the quarantine is `None` and
     /// only the symlink-mode restoration (a no-op off macOS) applies.
     pub fn new(archive: &Path) -> Self {
-        let quarantine = crate::quarantine::read_archive_quarantine(archive)
-            .ok()
-            .flatten();
+        let quarantine = crate::quarantine::read_archive_quarantine(archive);
         Faithful {
             quarantine,
             restore_link_modes: true,
