@@ -123,15 +123,110 @@ fn libc_uf_compressed() -> u32 {
     0x20 // UF_COMPRESSED, <sys/stat.h>
 }
 
+/// `--faithful` matches `archiveutil extractXcodeAEA`: the same tree, every
+/// item carrying the archive's quarantine (directories with no time, files
+/// and links with the extraction's), and symlinks their archived modes.
+#[cfg(target_os = "macos")]
+#[test]
+fn synthetic_extract_faithful() {
+    let dir = tmpdir("faithful");
+    let archive = dir.join("archive.aea");
+    fs::copy(fixture("archive.aea"), &archive).unwrap();
+    let qtn = "0081;6afeeeaf;TestAgent;3D1A7D69-89C5-4E7F-ACF3-FDC4AAA8F009";
+    let set = std::process::Command::new("xattr")
+        .args(["-w", "com.apple.quarantine", qtn])
+        .arg(&archive)
+        .status()
+        .unwrap();
+    assert!(set.success(), "xattr -w");
+
+    let (_, out, stats) = extract_fidelity_from(&archive, &dir, &["--faithful"]);
+    assert_eq!(stats["faithful"], true);
+    assert_eq!(stats["quarantined"], true);
+    let mut items = HashMap::new();
+    walk(&out, "", &mut items);
+    for (path, kind) in &items {
+        // No record names it: it is only the parent of a clamped `../`
+        // path. Items are quarantined as their records are written.
+        if path == "escaped" {
+            continue;
+        }
+        let v =
+            quarantine_of(&out.join(path)).unwrap_or_else(|| panic!("{path} is not quarantined"));
+        let f: Vec<&str> = v.split(';').collect();
+        assert_eq!(f.len(), 4, "{path}: {v}");
+        assert_eq!(
+            (f[0], f[2], f[3]),
+            ("0081", "TestAgent", "3D1A7D69-89C5-4E7F-ACF3-FDC4AAA8F009"),
+            "{path}"
+        );
+        if *kind == 'D' {
+            assert_eq!(f[1], "00000000", "{path}: directories carry no time");
+        } else {
+            assert_ne!(f[1], "00000000", "{path}: files and links carry a time");
+        }
+        if *kind == 'L' {
+            // The archive's links are 0777, not the umask's 0755.
+            assert_eq!(mode_of(&out.join(path)), 0o777, "{path} link mode");
+        }
+    }
+    // The destination itself is the caller's, as with `archiveutil`.
+    assert!(quarantine_of(&out).is_none());
+
+    // An archive without a quarantine leaves the tree unquarantined.
+    let (_, out, stats) =
+        extract_fidelity_from(&fixture("archive.aea"), &dir.join("plain"), &["--faithful"]);
+    assert_eq!(stats["quarantined"], false);
+    assert!(quarantine_of(&out.join("T/plain.txt")).is_none());
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The item's own `com.apple.quarantine` (not a symlink's target's).
+#[cfg(target_os = "macos")]
+fn quarantine_of(p: &Path) -> Option<String> {
+    let out = std::process::Command::new("xattr")
+        .args(["-s", "-p", "com.apple.quarantine"])
+        .arg(p)
+        .output()
+        .unwrap();
+    out.status.success().then(|| {
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end()
+            .to_string()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn faithful_is_macos_only() {
+    let dir = tmpdir("faithful");
+    let run = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(dir.join("out"))
+        .arg("--faithful")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2), "usage error");
+    assert!(!dir.join("out").exists(), "nothing written");
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Extract the synthetic archive with `extra` flags and check the exact
 /// tree against its manifest. Returns (temp dir, output dir, stats).
 fn extract_fidelity(tag: &str, extra: &[&str]) -> (PathBuf, PathBuf, Value) {
-    let dir = tmpdir(tag);
+    extract_fidelity_from(&fixture("archive.aea"), &tmpdir(tag), extra)
+}
+
+/// [`extract_fidelity`] of a copy of the synthetic archive, into `dir/out`.
+fn extract_fidelity_from(archive: &Path, dir: &Path, extra: &[&str]) -> (PathBuf, PathBuf, Value) {
+    let dir = dir.to_path_buf();
     let man = fixture_json("manifest.json");
     let out = dir.join("out");
     let run = xaea()
         .arg("extract")
-        .arg(fixture("archive.aea"))
+        .arg(archive)
         .arg(&out)
         .arg("--json")
         .args(extra)

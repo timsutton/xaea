@@ -218,7 +218,11 @@ impl Sink for DispatchSink {
                     .context("link record without LNK")??;
                 self.obj_seq += 1;
                 if !self.dry {
-                    self.links.push((rel, target.into_boxed_str()));
+                    self.links.push(Link {
+                        path: rel,
+                        target: target.into_boxed_str(),
+                        mode,
+                    });
                 }
                 self.st.links += 1;
             }

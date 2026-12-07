@@ -1,7 +1,9 @@
 //! Writer threads: they execute every filesystem syscall of the stream
 //! phase, and the final link and directory-mode passes.
 
+use super::Faithful;
 use super::links::{Link, link_pass};
+use super::quarantine::{Item, Quarantine};
 use crate::aa::Piece;
 use crate::decmpfs;
 use crate::prof::{self, C, K};
@@ -200,6 +202,8 @@ pub(super) struct Writer {
     /// The shared load table and this writer's slot in it, when the
     /// parser balances by load.
     load: Option<(Load, usize)>,
+    /// Set by `--faithful`.
+    faithful: Option<Arc<Faithful>>,
 }
 
 impl Writer {
@@ -209,16 +213,28 @@ impl Writer {
         compress: bool,
         link_workers: usize,
         load: Option<(Load, usize)>,
+        faithful: Option<Arc<Faithful>>,
     ) -> Self {
+        let policy = if faithful.is_some() {
+            decmpfs::Policy::Apple
+        } else {
+            decmpfs::Policy::Fast
+        };
         Writer {
             root,
             file_default,
             link_workers,
             cur: None,
-            enc: compress.then(decmpfs::Encoder::new),
+            enc: compress.then(|| decmpfs::Encoder::with_policy(policy)),
             refused: 0,
             load,
+            faithful,
         }
+    }
+
+    /// The quarantine every item gets (`--faithful`, quarantined archive).
+    fn quarantine(&self) -> Option<&Quarantine> {
+        self.faithful.as_ref()?.quarantine.as_ref()
     }
 
     /// Execute work until the channel closes. Returns how many files the
@@ -248,6 +264,12 @@ impl Writer {
                         std::fs::create_dir_all(&full)
                             .with_context(|| format!("mkdir {}", full.display()))?;
                     }
+                    // Whoever created it (a file writer may have, on
+                    // demand), this record is the directory's one message,
+                    // and its mode comes only in the final pass.
+                    if let Some(q) = self.quarantine() {
+                        q.apply_path(&full, Item::Dir);
+                    }
                     Ok(())
                 })
             }
@@ -257,7 +279,13 @@ impl Writer {
                 Ok(())
             }
             Work::LinkPass(links, independent) => prof::time(C::WLink, || {
-                link_pass(&self.root, &links, self.link_workers, independent)
+                link_pass(
+                    &self.root,
+                    &links,
+                    self.link_workers,
+                    independent,
+                    self.faithful.as_deref(),
+                )
             }),
             Work::DirModes(modes) => prof::time(C::WDirmode, || {
                 for (path, mode) in modes {
@@ -304,7 +332,7 @@ impl Writer {
         // writer that hasn't run it yet. An unconditional
         // create_dir_all here cost two syscalls per file — mkdir
         // (EEXIST) + stat — about 250k across an Xcode tree.
-        match prof::time(C::WOpen, || open(full)) {
+        let f = match prof::time(C::WOpen, || open(full)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(p) = full.parent() {
                     prof::time(C::WMkp, || std::fs::create_dir_all(p))
@@ -314,7 +342,13 @@ impl Writer {
             }
             r => r,
         }
-        .with_context(|| format!("create {}", full.display()))
+        .with_context(|| format!("create {}", full.display()))?;
+        // Before any mode: the kernel checks xattr writes against the
+        // file's mode, so a 0444 file would refuse it afterwards.
+        if let Some(q) = self.quarantine() {
+            prof::time(C::WQuarantine, || q.apply_file(&f));
+        }
+        Ok(f)
     }
 
     fn pwrite_all(f: &File, mut b: &[u8], mut off: u64) -> Result<()> {
