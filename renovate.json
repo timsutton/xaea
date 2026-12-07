@@ -5,7 +5,7 @@
     "helpers:pinGitHubActionDigests",
     ":semanticCommitTypeAll(chore)"
   ],
-  "enabledManagers": ["cargo", "github-actions", "regex"],
+  "enabledManagers": ["cargo", "github-actions", "custom.regex"],
   "schedule": ["before 6am on monday"],
   "timezone": "America/Toronto",
   "prConcurrentLimit": 5,
