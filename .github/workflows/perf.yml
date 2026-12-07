@@ -27,9 +27,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Same pinned compiler as ci.yml, so benchmarks stay comparable across runs
-  # and across codegen changes from a Rust release. Renovate's github-actions
-  # manager keeps the action digests current but does not see this value;
-  # bump it by hand (or teach Renovate about it with a regex manager rule).
+  # and across codegen changes from a Rust release. Renovate keeps both the
+  # action digests and this value current (regex manager rule in renovate.json).
   RUST_VERSION: 1.100.0
 
 concurrency:
