@@ -26,7 +26,6 @@ impl Progress {
 }
 
 static STATUS_WANTED: AtomicBool = AtomicBool::new(false);
-static STATUS_SHOWN: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_status(_sig: libc::c_int) {
     // Async-signal-safe: only flips a flag; the parser prints.
@@ -61,22 +60,14 @@ pub(super) fn maybe_print(p: &Progress, nseg: usize) {
     if !STATUS_WANTED.swap(false, Relaxed) {
         return;
     }
-    STATUS_SHOWN.store(true, Relaxed);
     let secs = p.started.elapsed().as_secs_f64().max(1e-6);
     let seg = p.seg_done.load(Relaxed);
     let bytes = p.bytes_out.load(Relaxed);
-    eprint!(
-        "\r\x1b[K ^T  seg {seg}/{nseg} ({:.0}%)  {:.2} GiB payload  {:.0} MiB/s  files {}  {secs:.1}s",
+    eprintln!(
+        " ^T  seg {seg}/{nseg} ({:.0}%)  {:.2} GiB payload  {:.0} MiB/s  files {}  {secs:.1}s",
         100.0 * seg as f64 / nseg as f64,
         gib(bytes),
         bytes as f64 / secs / (1u64 << 20) as f64,
         p.files.load(Relaxed),
     );
-}
-
-/// Terminate a dangling status line so normal output starts fresh.
-pub(super) fn end_line() {
-    if STATUS_SHOWN.swap(false, Relaxed) {
-        eprintln!();
-    }
 }

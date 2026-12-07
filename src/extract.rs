@@ -392,7 +392,6 @@ fn extract_body(
         prof::report();
     }
     status::maybe_print(&prog, nseg);
-    status::end_line();
     if compress && refused > 0 {
         eprintln!(
             "warning: the volume refused compression for {refused} files; they were written uncompressed"
