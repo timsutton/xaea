@@ -3,6 +3,15 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+
+* `xaea extract --faithful`: copy the archive file's `com.apple.quarantine`
+  extended attribute onto every extracted file, directory, and symlink, and
+  restore each symlink's archived permission bits, matching the output Archive
+  Utility produces (macOS only; opt-in and slightly slower).
+
 ## 0.2.2 - 2026-12-05
 
 ### Added

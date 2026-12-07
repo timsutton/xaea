@@ -8,6 +8,7 @@ mod exit;
 mod extract;
 mod kdf;
 mod prof;
+mod quarantine;
 mod sigverify;
 mod spool;
 mod xz;

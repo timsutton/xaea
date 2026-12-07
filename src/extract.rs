@@ -159,6 +159,41 @@ pub struct Opts {
     /// as Apple's extractor does. Already resolved against the output
     /// volume by [`resolve_compress`].
     pub compress: bool,
+    /// Copy the archive file's `com.apple.quarantine` attribute onto every
+    /// extracted item and restore each symlink's archived mode, matching
+    /// Archive Utility (macOS only; opt-in, slower). When `None`, no
+    /// quarantine work is done and symlink modes are left at the default.
+    pub faithful: Option<Faithful>,
+}
+
+/// What [`Opts::faithful`] asks the writers to restore beyond the plain
+/// tree, resolved once per extraction.
+#[derive(Clone)]
+pub struct Faithful {
+    /// The archive file's `com.apple.quarantine` value, verbatim, when it
+    /// has one. `None` means the archive carried no such attribute (or the
+    /// platform can't read one), so no quarantine work is done.
+    pub quarantine: Option<Vec<u8>>,
+    /// Whether to `lchmod` each symlink to its archived mode (the faithful
+    /// behaviour). Always done under `--faithful`; kept as a field so the
+    /// writer path can skip the syscall entirely when it's off.
+    pub restore_link_modes: bool,
+}
+
+impl Faithful {
+    /// Build the faithful policy from the `--faithful` flag and the archive
+    /// file's path: read its `com.apple.quarantine` once. Off macOS, or when
+    /// the archive carries no such attribute, the quarantine is `None` and
+    /// only the symlink-mode restoration (a no-op off macOS) applies.
+    pub fn new(archive: &Path) -> Self {
+        let quarantine = crate::quarantine::read_archive_quarantine(archive)
+            .ok()
+            .flatten();
+        Faithful {
+            quarantine,
+            restore_link_modes: true,
+        }
+    }
 }
 
 /// Whether to store files compressed. Either way, a volume that can't hold
@@ -286,13 +321,15 @@ fn extract_body(
         .unzip();
     let load: Option<Load> = (compress || std::env::var_os("XAEA_BALANCE").is_some())
         .then(|| (0..nw).map(|_| PaddedAtomicU64::new(0)).collect());
+    let faithful = opts.faithful.clone();
     let writers: Vec<_> = wrx
         .into_iter()
         .enumerate()
         .map(|(i, rx)| {
             let root = opts.out.clone();
             let load = load.clone().map(|l| (l, i));
-            let writer = Writer::new(root, file_default, compress, nw, load);
+            let faithful = faithful.clone();
+            let writer = Writer::new(root, file_default, compress, nw, load, faithful);
             thread::spawn(move || writer.run(&rx))
         })
         .collect();

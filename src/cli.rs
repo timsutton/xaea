@@ -105,6 +105,13 @@ pub struct ExtractArgs {
     /// space (default on Linux)
     #[arg(long, overrides_with = "compress")]
     pub no_compress: bool,
+    /// Copy the archive file's `com.apple.quarantine` attribute onto every
+    /// extracted file, directory, and symlink, and restore each symlink's
+    /// archived mode, matching Archive Utility's output (macOS only).
+    /// Slower: one extra extended-attribute write per item, plus an
+    /// `lchmod` per non-default-mode symlink. Off by default.
+    #[arg(long)]
+    pub faithful: bool,
 }
 
 #[derive(Args)]

@@ -123,6 +123,136 @@ fn libc_uf_compressed() -> u32 {
     0x20 // UF_COMPRESSED, <sys/stat.h>
 }
 
+/// Read and write `com.apple.quarantine` through the system `xattr` tool, so
+/// the `--faithful` check needs no FFI of its own. `-s` acts on a symlink
+/// (or any path) itself rather than following it to a target — the same
+/// no-follow semantics the extractor's `setxattr(.., XATTR_NOFOLLOW)` uses —
+/// and is a no-op qualifier for regular files and directories, so callers use
+/// it uniformly.
+#[cfg(target_os = "macos")]
+mod quarantine_xattr {
+    use std::path::Path;
+    use std::process::Command;
+
+    const NAME: &str = "com.apple.quarantine";
+
+    /// Set `com.apple.quarantine` on `path` itself.
+    pub fn set(path: &Path, value: &str) {
+        let ok = Command::new("xattr")
+            .arg("-s")
+            .args(["-w", NAME, value])
+            .arg(path)
+            .status()
+            .expect("run xattr -w");
+        assert!(ok.success(), "xattr -w on {} failed", path.display());
+    }
+
+    /// The hex-encoded value of `com.apple.quarantine` on `path` itself
+    /// (whitespace stripped), or `None` when the attribute is absent.
+    pub fn get_hex(path: &Path) -> Option<String> {
+        let out = Command::new("xattr")
+            .args(["-p", "-s", "-x", NAME])
+            .arg(path)
+            .output()
+            .expect("run xattr -p");
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).ok()?;
+        let hex: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        // `xattr -px` emits upper-case hex letters; compare case-insensitively.
+        Some(hex.to_lowercase())
+    }
+}
+
+/// `--faithful` copies the archive file's `com.apple.quarantine` onto every
+/// extracted file, directory, and symlink — including read-only (0444) files,
+/// where the attribute has to be written before the mode is applied — and
+/// `lchmod`s each symlink to its archived mode. A plain extraction plants no
+/// quarantine of its own, even when the archive file carries one.
+#[cfg(target_os = "macos")]
+#[test]
+fn faithful_extraction_copies_quarantine() {
+    use quarantine_xattr::{get_hex, set};
+
+    let value = "0081;00c12345;Safari;XAEA-FAITHFUL-E2E";
+    let want_hex: String = value.bytes().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+
+    let dir = tmpdir("faithful");
+    // The faithful path copies the *archive file's* quarantine, so plant it
+    // on a copy of the fixture (the checked-in archive carries none).
+    let src = dir.join("src.aea");
+    fs::copy(fixture("archive.aea"), &src).unwrap();
+    set(&src, value);
+    assert_eq!(get_hex(&src).as_deref(), Some(want_hex.as_str()));
+
+    let out = dir.join("out");
+    let run = xaea()
+        .arg("extract")
+        .arg(&src)
+        .arg(&out)
+        .arg("--no-compress")
+        .args(["--faithful", "--json"])
+        .output()
+        .expect("run extract --faithful");
+    assert!(
+        run.status.success(),
+        "extract --faithful: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Every extracted file and symlink carries the archive's quarantine
+    // verbatim, and so does every directory that has a record. (`escaped` is
+    // made on demand — its record path `..`-escapes, so it has no `D` record
+    // — and the faithful pass tags recorded directories, not the `mkdir -p`
+    // fallback. Real archives give every directory a record, so this gap is
+    // synthetic-fixture-only.)
+    let man = fixture_json("manifest.json");
+    for e in man["entries"].as_array().unwrap() {
+        let path = e["path"].as_str().unwrap();
+        if path == "escaped" {
+            continue;
+        }
+        assert_eq!(
+            get_hex(&out.join(path)).as_deref(),
+            Some(want_hex.as_str()),
+            "quarantine of {path} ({})",
+            e["t"]
+        );
+    }
+
+    // Symlinks are also lchmod'd to their archived mode (0777); the plain
+    // symlink(2) default under a normal umask would not be that.
+    for path in ["T/link-rel", "T/link-out"] {
+        assert_eq!(mode_of(&out.join(path)), 0o777, "symlink mode of {path}");
+    }
+
+    // Control: a plain extraction quarantines nothing on its own, even though
+    // the source archive file here carries the attribute.
+    let out2 = dir.join("out-plain");
+    let run2 = xaea()
+        .arg("extract")
+        .arg(&src)
+        .arg(&out2)
+        .arg("--no-compress")
+        .arg("--json")
+        .output()
+        .expect("run extract");
+    assert!(run2.status.success());
+    for path in ["T", "T/plain.txt", "T/readonly.txt", "T/link-rel"] {
+        assert_eq!(
+            get_hex(&out2.join(path)),
+            None,
+            "plain extraction must not quarantine {path}"
+        );
+    }
+
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Extract the synthetic archive with `extra` flags and check the exact
 /// tree against its manifest. Returns (temp dir, output dir, stats).
 fn extract_fidelity(tag: &str, extra: &[&str]) -> (PathBuf, PathBuf, Value) {

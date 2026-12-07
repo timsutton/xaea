@@ -218,7 +218,10 @@ impl Sink for DispatchSink {
                     .context("link record without LNK")??;
                 self.obj_seq += 1;
                 if !self.dry {
-                    self.links.push((rel, target.into_boxed_str()));
+                    // Carry the archived permission bits so `--faithful` can
+                    // `lchmod` the link to them; the default path ignores the
+                    // mode and leaves the symlink(2) default (0755).
+                    self.links.push((rel, target.into_boxed_str(), mode));
                 }
                 self.st.links += 1;
             }

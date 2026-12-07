@@ -59,6 +59,9 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         verify: !args.no_verify,
         decoder: args.decoder,
         compress,
+        faithful: args
+            .faithful
+            .then(|| extract::Faithful::new(&archive.src.path)),
     };
     let st = extract::extract(&env, &archive.src.path, &opts).with_exit(Exit::Extraction)?;
     let secs = t0.elapsed().as_secs_f64();
