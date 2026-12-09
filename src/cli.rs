@@ -113,13 +113,7 @@ pub struct ExtractArgs {
     /// space (default on Linux)
     #[arg(long, overrides_with = "compress")]
     pub no_compress: bool,
-    /// APFS compression algorithm (implies --compress; macOS only):
-    /// `lzbitmap` (default, macOS 12+, matches Apple's extractor),
-    /// `lz4` (yields ~15-20% faster extraction at the cost of ~20% more
-    /// disk space than lzbitmap, still ~54% smaller than --no-compress;
-    /// falls back to lzbitmap if unsupported by the host kernel), or
-    /// `lzfse` (yields ~7% less disk space than lzbitmap at slower
-    /// extraction speed; macOS 10.11+)
+    /// APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)
     #[arg(long, value_enum, conflicts_with = "no_compress")]
     pub compress_algo: Option<CompressAlgo>,
 }
