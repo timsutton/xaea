@@ -117,12 +117,14 @@ pub struct ExtractArgs {
         long,
         value_enum,
         conflicts_with = "no_compress",
+        hide_possible_values = true,
         help = "\
-APFS compression algorithm (implies --compress; macOS only; default: lzbitmap):
-- lzbitmap: default; matches Apple's extractor (macOS 12+)
-- lz4:      ~15-20% faster extraction, ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap
-- lzfse:    ~7% less disk space than lzbitmap, slower extraction (macOS 10.11+)",
-        long_help = "APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)"
+APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)
+
+Possible values:
+- lzbitmap: Default; matches Apple's extractor (macOS 12+)
+- lz4:      ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
+- lzfse:    ~7% less disk space than lzbitmap at slower extraction speed (macOS 10.11+)"
     )]
     pub compress_algo: Option<CompressAlgo>,
 }
