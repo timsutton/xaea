@@ -470,8 +470,11 @@ fn extract_body(
     let parser_done = prog.started.elapsed().as_secs_f64();
     let parse_res = parse_res.and_then(|()| sink.close_cur());
     if parse_res.is_err() {
-        sink.abort();
+        // Order matters: `sink.abort` closes the in-flight stream channel, and a
+        // writer that sees that before the abort flag finalizes the partial file
+        // and reports "incomplete" in place of the real error.
         pool.abort();
+        sink.abort();
     } else {
         pool.close_work();
     }
