@@ -74,6 +74,12 @@ pub struct ExtractArgs {
     /// Verification is on by default.
     #[arg(long)]
     pub no_verify: bool,
+    /// Skip per-segment SHA-256 checksums over decoded bytes while keeping
+    /// signature, certificate chain, and header/segment HMAC verification.
+    /// Every compressed byte on disk is still authenticated before decoding;
+    /// skips only the post-decompression hash pass.
+    #[arg(long)]
+    pub no_checksums: bool,
     /// Decoder threads (default: cores-1, or cores/2 when compressing, min 2)
     #[arg(short, long)]
     pub jobs: Option<usize>,

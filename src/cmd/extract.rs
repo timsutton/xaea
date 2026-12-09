@@ -57,6 +57,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         }),
         prealloc: args.prealloc,
         verify: !args.no_verify,
+        checksums: !args.no_verify && !args.no_checksums,
         decoder: args.decoder,
         compress,
     };
@@ -70,6 +71,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
                 "out": out.display().to_string(),
                 "dry_run": args.dry_run,
                 "verified": opts.verify,
+                "checksums": opts.checksums,
                 "decoder": args.decoder.name(),
                 "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
                 "dirs": st.dirs, "files": st.files, "links": st.links,

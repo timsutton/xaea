@@ -35,19 +35,19 @@ pub(crate) struct SegInfo {
 }
 
 impl SegInfo {
-    pub(crate) fn new(seg: &Segment, spc: u32, verify: bool) -> Self {
+    pub(crate) fn new(seg: &Segment, spc: u32, verify_mac: bool, verify_cksum: bool) -> Self {
         SegInfo {
             off: seg.data_off as u64,
             comp: seg.comp,
             orig: seg.orig,
             cluster: seg.cluster,
             local: seg.index - seg.cluster * spc,
-            mac: verify.then(|| {
+            mac: verify_mac.then(|| {
                 seg.mac
                     .try_into()
                     .expect("segment MAC is 32 bytes (validated by Envelope::parse)")
             }),
-            cksum: if verify {
+            cksum: if verify_cksum {
                 seg.cksum.try_into().ok()
             } else {
                 None
@@ -117,4 +117,87 @@ pub(crate) fn decode_segment(
         );
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn xz_encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        liblzma::read::XzEncoder::new(data, 1)
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn decode_segment_can_skip_checksum_while_enforcing_mac() {
+        let plain: Vec<u8> = (0..8192u32).map(|i| (i * 13 % 251) as u8).collect();
+        let comp = xz_encode(&plain);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&comp).unwrap();
+        tmp.flush().unwrap();
+        let fh = File::open(tmp.path()).unwrap();
+
+        let ck: Key = [0x42; 32];
+        let segkey = kdf::segment_key(&ck, 0);
+        let good_mac = kdf::mac(&segkey, &comp, b"");
+        let bad_mac = [0u8; 32];
+        let bad_cksum = [0xFFu8; 32];
+
+        let make_seg = |mac: Option<[u8; 32]>, cksum: Option<[u8; 32]>| SegInfo {
+            off: 0,
+            comp: comp.len() as u32,
+            orig: plain.len() as u32,
+            cluster: 0,
+            local: 0,
+            mac,
+            cksum,
+        };
+
+        let mut scratch = Vec::new();
+        // With checksum enabled, a bad SHA-256 fails even when the MAC matches.
+        let err = decode_segment(
+            &fh,
+            &make_seg(Some(good_mac), Some(bad_cksum)),
+            0,
+            XzDecoder::LzmaTurbo,
+            Some(&[ck]),
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // With checksum skipped (`--no-checksums`), a valid MAC passes and decodes.
+        let decoded = decode_segment(
+            &fh,
+            &make_seg(Some(good_mac), None),
+            0,
+            XzDecoder::LzmaTurbo,
+            Some(&[ck]),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(&*decoded, &plain[..]);
+
+        // Even with checksum skipped, a bad MAC is still rejected before decoding.
+        let err = decode_segment(
+            &fh,
+            &make_seg(Some(bad_mac), None),
+            0,
+            XzDecoder::LzmaTurbo,
+            Some(&[ck]),
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("segment MAC mismatch"),
+            "unexpected error: {err}"
+        );
+    }
 }

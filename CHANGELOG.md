@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+* `extract --no-checksums`: skip per-segment SHA-256 verification over
+  decompressed bytes while keeping signature, certificate-chain, and
+  header/segment HMAC checks (still authenticating every compressed byte on
+  disk before decoding).
+
 ### Fixed
 
 * End `SIGINFO` (Ctrl-T) / `SIGUSR1` progress reports with a newline instead of

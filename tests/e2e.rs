@@ -84,6 +84,80 @@ fn synthetic_verifies_green() {
 fn synthetic_extract_fidelity() {
     let (dir, _, stats) = extract_fidelity("fidelity", &["--no-compress"]);
     assert_eq!(stats["compressed"], false);
+    assert_eq!(stats["verified"], true);
+    assert_eq!(stats["checksums"], true);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn extract_no_checksums_fidelity_and_still_verifies_macs() {
+    let (dir, _, stats) = extract_fidelity("no-checksums", &["--no-checksums", "--no-compress"]);
+    assert_eq!(stats["verified"], true);
+    assert_eq!(stats["checksums"], false);
+
+    // `--no-verify` reports both verified and checksums false.
+    let no_verify_out = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(dir.join("no-verify"))
+        .args(["--no-verify", "--no-compress", "--json"])
+        .output()
+        .unwrap();
+    assert!(no_verify_out.status.success());
+    let nv: Value = serde_json::from_slice(&no_verify_out.stdout).unwrap();
+    assert_eq!(nv["verified"], false);
+    assert_eq!(nv["checksums"], false);
+
+    // `--no-checksums` still refuses tampered signatures, root MACs, and
+    // compressed/stored segment bytes.
+    let aea = fixture("archive.aea");
+    let off = sig_off(&aea);
+    let bad_sig = dir.join("bad-sig.aea");
+    fs::copy(&aea, &bad_sig).unwrap();
+    flip_byte(&bad_sig, off + 10);
+    let run = xaea()
+        .arg("extract")
+        .arg(&bad_sig)
+        .arg(dir.join("out-bad-sig"))
+        .arg("--no-checksums")
+        .output()
+        .unwrap();
+    assert!(!run.status.success(), "--no-checksums must reject bad sig");
+
+    let bytes = fs::read(&aea).unwrap();
+    let segs = segment_layout(&bytes);
+    let comp_seg = segs
+        .iter()
+        .enumerate()
+        .find(|(_, (_, orig, comp))| comp != orig)
+        .unwrap();
+    let stored_seg = segs
+        .iter()
+        .enumerate()
+        .find(|(_, (_, orig, comp))| comp == orig)
+        .unwrap();
+    for (label, (idx, &(seg_off, _, _))) in [("compressed", comp_seg), ("stored", stored_seg)] {
+        let tampered = dir.join(format!("{label}.aea"));
+        fs::copy(&aea, &tampered).unwrap();
+        flip_byte(&tampered, seg_off);
+        let run = xaea()
+            .arg("extract")
+            .arg(&tampered)
+            .arg(dir.join(format!("out-{label}")))
+            .arg("--no-checksums")
+            .output()
+            .unwrap();
+        assert!(
+            !run.status.success(),
+            "--no-checksums must reject tampered {label} segment {idx}"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("segment MAC mismatch"),
+            "{label} segment {idx} should report segment MAC mismatch, got: {stderr}"
+        );
+    }
+
     fs::remove_dir_all(&dir).ok();
 }
 
