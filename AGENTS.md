@@ -39,7 +39,7 @@ Other AI agents may add comments on PRs, feel free to address them autonomously.
 
 Only when explicitly asked to cut a release. The sequence is described in the header of `.github/workflows/release.yml` (see also `doc/RELEASING-LOCALLY.md` for dry runs). In short:
 
-1. In a PR, bump `version` in `Cargo.toml` (and `Cargo.lock`) and rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - YYYY-MM-DD`. The release fails without a CHANGELOG section for that exact version. The user merges it.
+1. In a PR, bump `version` in `Cargo.toml` (and `Cargo.lock`) and rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z - YYYY-MM-DD` and add a fresh, empty `## Unreleased` above it. The release fails without a CHANGELOG section for that exact version. The user merges it.
 2. Optionally dry-run: Actions → Release → Run workflow with **snapshot** ticked.
 3. From up-to-date `main`, `git tag vX.Y.Z && git push origin vX.Y.Z`. Pushing a tag publishes a release, so confirm with the user first.
 4. The workflow builds and signs the assets, attests provenance and publishes the release, then opens a Homebrew tap PR for the user to merge.
