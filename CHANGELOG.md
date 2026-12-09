@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-09
+
 ### Added
 
 * `xaea extract --compress-algo <lzbitmap|lz4|lzfse>`: choose the APFS
