@@ -1,5 +1,6 @@
 /target
 /bazel-*
+/user.bazelrc
 /dist
 /fixtures/*
 !/fixtures/.gitkeep

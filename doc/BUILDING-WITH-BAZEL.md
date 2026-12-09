@@ -38,31 +38,52 @@ This runs the unit and CLI integration suites using the checked-in
 Xcode fixture, use the existing Cargo fixture test with `AEA_FIXTURE` and
 `--ignored`.
 
+## Machine-local configuration
+
+`.bazelrc` ends with `try-import %workspace%/user.bazelrc`, so a `user.bazelrc`
+beside it is read on every Bazel invocation, and a checkout without one works
+unchanged. `user.bazelrc` is gitignored: keep server endpoints, credentials,
+and worker routing there instead of in the committed config.
+
 ## Remote cache
 
-If a gRPC cache is listening on port 8980 on your machine, enable it with
-the `remote_cache` configuration in `.bazelrc`.
+Point Bazel at a REAPI gRPC cache from `user.bazelrc`:
 
-```sh
-bazel build --config=remote_cache //:xaea
+```bazelrc
+build:remote_cache --remote_cache=grpc://localhost:8980
 ```
 
-This configuration reads cached outputs and uploads results of local builds.
+`bazel build --config=remote_cache //:xaea` then reads cached outputs and
+uploads the results of local builds.
 
 ## Remote execution
 
-The `remote_exec` configuration routes actions to the `ubuntu24-04-v2` pool
-in Buildbarn's `homelab` instance. Bazel selects Linux Arm64 as both the
-execution and target platform, including when the client runs on macOS.
-The profile uses the `llvm` module's hermetic toolchain for C compilation
-and linking.
+Remote execution needs an endpoint, your scheduler's worker routing properties,
+and a target platform. `BUILD.bazel` provides `//:remote_linux_arm64`, which
+inherits `@rules_rs//rs/platforms:aarch64-unknown-linux-gnu` so the resolved
+crates select for the right libc; a config in `user.bazelrc` then looks like
+this, with your instance and worker properties filled in:
+
+```bazelrc
+build:remote_exec --remote_executor=grpc://localhost:8980
+build:remote_exec --remote_instance_name=<instance>
+build:remote_exec --remote_default_exec_properties=<key>=<value>
+build:remote_exec --platforms=//:remote_linux_arm64
+build:remote_exec --extra_execution_platforms=//:remote_linux_arm64
+build:remote_exec --extra_toolchains=@llvm//toolchain:linux_aarch64_to_linux_aarch64
+build:remote_exec --symlink_prefix=bazel-linux-
+```
+
+The `llvm` toolchain supplies hermetic C compilation and linking on the
+executor, which is what lets a macOS client build a Linux binary. The
+`--symlink_prefix` keeps that output tree out of the way of local builds.
 
 ```sh
 bazel build --config=remote_exec //:xaea
 bazel test --config=remote_exec //:tests
 ```
 
-This profile puts the Linux binary in `bazel-linux-bin` and test logs in
-`bazel-linux-testlogs`. To use a different server with the same worker
-configuration, override `--remote_cache`, `--remote_executor`, and
-`--remote_instance_name` on the command line.
+This puts the Linux binary in `bazel-linux-bin` and test logs in
+`bazel-linux-testlogs`. `--remote_default_exec_properties` may be repeated once
+per property.
+
