@@ -414,8 +414,7 @@ fn extract_rejects_tampered_segment_mac_compressed_and_stored() {
 
     for (label, (idx, &(off, _, _))) in [("compressed", comp_seg), ("stored", stored_seg)] {
         let tampered = dir.join(format!("{label}.aea"));
-        fs::copy(&aea, &tampered).unwrap();
-        flip_byte(&tampered, off);
+        write_with_flipped_byte(&aea, &tampered, off);
         let run = xaea()
             .arg("extract")
             .arg(&tampered)
