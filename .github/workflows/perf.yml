@@ -1,13 +1,17 @@
 name: Perf
 
-# Manual benchmark of xaea against the real Xcode AEA fixture on a GitHub
+# Daily and manual benchmark of xaea against the real Xcode AEA fixture on a GitHub
 # macOS runner (macOS is the speed-priority platform). Numbers from shared
 # runners are noisy, so treat them as a trend line and a regression
 # tripwire, not as headline figures. The runner CPU model is
 # printed in each job summary; compare runs only when it matches, and
-# dispatch several runs to establish a baseline spread.
+# dispatch several runs to establish a baseline spread. The daily scheduled
+# run (main only) always includes the full on-disk extraction, so the history
+# of Perf runs on main doubles as that baseline spread.
 
 on:
+  schedule:
+    - cron: "23 6 * * *" # daily, 06:23 UTC
   pull_request:
     # Only changes that can affect speed; docs/tests-only PRs skip this.
     paths: [src/**, Cargo.toml, Cargo.lock, .github/workflows/perf.yml]
@@ -40,14 +44,21 @@ jobs:
     name: Benchmark
     runs-on: macos-latest
     # Fork PRs can't read the fixture secret; skip rather than fail.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'schedule' && github.repository == 'timsutton/xaea')
+      || github.event_name == 'workflow_dispatch'
     env:
       AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
       AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
-      RUNS: ${{ inputs.runs || '3' }}
+      RUNS: ${{ inputs.runs || (github.event_name == 'schedule' && '5') || '3' }}
       # Regression gate. Shared runners are noisy: keep this well above the
       # observed baseline and tighten it as the baseline firms up.
       MAX_SECONDS: ${{ inputs.max_seconds || vars.PERF_MAX_SECONDS || '120' }}
+      # Same idea for the compressed full extraction (only checked when that
+      # benchmark ran). Observed ~77 s on the RC fixture; start loose and
+      # tighten once the daily runs show the real spread.
+      MAX_FULL_SECONDS: ${{ vars.PERF_MAX_FULL_SECONDS || '100' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -112,7 +123,7 @@ jobs:
             --output null
 
       - name: Benchmark (full extract)
-        if: inputs.full_extract
+        if: github.event_name == 'schedule' || inputs.full_extract
         run: |
           U=target/release/xaea
           OUT="$RUNNER_TEMP/out"
@@ -157,11 +168,19 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, sys
-          limit = float(os.environ["MAX_SECONDS"])
-          rs = {r["name"]: r for r in json.load(open("perf/readonly.json"))["results"]}
-          mean = rs["extract --dry-run"]["summary"]["time_wall_clock"]["mean"]
-          print(f"extract --dry-run mean {mean:.2f}s (limit {limit:g}s)")
-          if mean > limit:
-              print(f"::error title=Perf regression::extract --dry-run took {mean:.1f}s on average, over the {limit:g}s limit")
-              sys.exit(1)
+          failed = False
+
+          def check(path, bench, limit):
+              global failed
+              rs = {r["name"]: r for r in json.load(open(path))["results"]}
+              mean = rs[bench]["summary"]["time_wall_clock"]["mean"]
+              print(f"{bench} mean {mean:.2f}s (limit {limit:g}s)")
+              if mean > limit:
+                  print(f"::error title=Perf regression::{bench} took {mean:.1f}s on average, over the {limit:g}s limit")
+                  failed = True
+
+          check("perf/readonly.json", "extract --dry-run", float(os.environ["MAX_SECONDS"]))
+          if os.path.exists("perf/full.json"):
+              check("perf/full.json", "extract (on disk, compressed: the macOS default)", float(os.environ["MAX_FULL_SECONDS"]))
+          sys.exit(1 if failed else 0)
           PY
