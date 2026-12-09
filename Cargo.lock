@@ -1168,7 +1168,6 @@ dependencies = [
  "hmac",
  "libc",
  "liblzma",
- "liblzma-sys",
  "lzma-turbo",
  "memmap2",
  "p256",

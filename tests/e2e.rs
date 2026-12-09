@@ -676,7 +676,7 @@ fn evil_symlink_archives_are_refused_and_contained() {
 #[test]
 fn decoders_produce_identical_trees() {
     let dir = tmpdir("decoders");
-    let mut decoders = vec!["lzma-turbo", "liblzma"];
+    let mut decoders = vec!["lzma-turbo"];
     if cfg!(target_os = "macos") {
         decoders.push("libcompression");
     }

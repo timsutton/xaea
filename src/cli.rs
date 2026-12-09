@@ -47,8 +47,7 @@ pub struct InspectArgs {
     #[arg(long)]
     pub no_checksums: bool,
     /// LZMA decoder: `lzma-turbo` (Rust port of 7-Zip's decoder, the
-    /// default), `liblzma` (vendored xz-utils) or `libcompression` (Apple's
-    /// OS-provided library; macOS only)
+    /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
 }
@@ -102,8 +101,7 @@ pub struct ExtractArgs {
     #[arg(long)]
     pub prealloc: bool,
     /// LZMA decoder: `lzma-turbo` (Rust port of 7-Zip's decoder, the
-    /// default), `liblzma` (vendored xz-utils) or `libcompression` (Apple's
-    /// OS-provided library; macOS only)
+    /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
     /// Store files using APFS compression (default on macOS)
@@ -146,8 +144,7 @@ pub struct CatArgs {
     #[arg(short, long)]
     pub jobs: Option<usize>,
     /// LZMA decoder: `lzma-turbo` (Rust port of 7-Zip's decoder, the
-    /// default), `liblzma` (vendored xz-utils) or `libcompression` (Apple's
-    /// OS-provided library; macOS only)
+    /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
 }
