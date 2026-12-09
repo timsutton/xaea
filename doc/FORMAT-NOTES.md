@@ -200,3 +200,40 @@ by hand and reading them back through the kernel (`src/decmpfs.rs`):
 * **Gotcha:** the kernel checks xattr writes against the *file's mode*, not
   the fd's open mode, so a 0444 file refuses `fsetxattr` with EACCES even on
   a writable fd. Apply the mode after storing.
+
+### Inspecting kernel-supported `decmpfs` types
+
+Every registered `decmpfs` decompressor can be listed on a live macOS system
+without root via IOKit:
+
+```sh
+ioreg -r -c IOResources | grep 'AppleFSCompression\.Type'
+```
+
+In Apple's open-source XNU
+([`bsd/kern/decmpfs.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/decmpfs.c)),
+`register_decmpfs_decompressor()` publishes
+`com.apple.AppleFSCompression.Type<N> = Yes` on `IOResources` via
+`IOServicePublishResource` whenever a handler registers. The static kext
+declarations live in `Contents/Info.plist` of
+`/System/Library/Extensions/AppleFSCompressionTypeZlib.kext` (`providesType3`–`12`,
+with types `13`–`16` registered at boot) and
+`/System/Library/Extensions/AppleFSCompressionTypeDataless.kext` (`providesType5`).
+
+Registered handlers on macOS 27.3 (14 types total, none above 16):
+
+| types (inline / resource fork) | format | provider |
+|---|---|---|
+| **1** | uncompressed data inline in xattr (`CMP_Type1`) | XNU (`decmpfs.c`) |
+| **3 / 4** | Zlib (DEFLATE) | `AppleFSCompressionTypeZlib.kext` |
+| **5** | dataless / placeholder files | `AppleFSCompressionTypeDataless.kext` |
+| **7 / 8** | LZVN | `AppleFSCompressionTypeZlib.kext` |
+| **9 / 10** | uncompressed / raw (chunked) | `AppleFSCompressionTypeZlib.kext` |
+| **11 / 12** | LZFSE (`--compress-algo lzfse`) | `AppleFSCompressionTypeZlib.kext` |
+| **13 / 14** | LZBITMAP (`--compress-algo lzbitmap`, default) | `AppleFSCompressionTypeZlib.kext` |
+| **15 / 16** | LZ4 (`--compress-algo lz4`, macOS 27+) | `AppleFSCompressionTypeZlib.kext` |
+
+macOS 15 and macOS 26 stop at type 14; macOS 27 adds types 15/16 (`LZ4`).
+Other `libcompression` codecs — including macOS 27's `COMPRESSION_LZMESH`
+(`0xE05`) and `COMPRESSION_LZRAVEN` (`0xD05`), as well as `COMPRESSION_BROTLI`
+and `COMPRESSION_LZ4_RAW` — do not have kernel `decmpfs` handlers as of macOS 27.3.
