@@ -1,7 +1,8 @@
 //! Writer threads: they execute every filesystem syscall of the stream
 //! phase, and the final link and directory-mode passes.
 
-use super::pool::{BatchTask, IoGate, StreamTask};
+use super::pool::{BatchTask, IoGate, SharedPool, StreamTask};
+use crate::aa::Piece;
 use crate::decmpfs::{self, ArenaPrepared};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
@@ -10,6 +11,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 /// Current process umask plus effective directory default.
 pub(super) fn create_defaults() -> (u32, u32) {
@@ -106,10 +109,11 @@ impl Writer {
     }
 
     /// Fill `self.c_path` with `root/rel\0` (no heap allocation).
-    fn fill_c_path(&mut self, rel: &Path) {
+    fn fill_c_path(&mut self, rel: &Path) -> Result<()> {
+        let rb = rel.as_os_str().as_bytes();
+        ensure!(!rb.contains(&0), "path contains NUL byte: {rel:?}");
         self.c_path.clear();
         self.c_path.extend_from_slice(&self.root_bytes);
-        let rb = rel.as_os_str().as_bytes();
         if !rb.is_empty() {
             if !self.c_path.ends_with(b"/") {
                 self.c_path.push(b'/');
@@ -117,6 +121,7 @@ impl Writer {
             self.c_path.extend_from_slice(rb);
         }
         self.c_path.push(0);
+        Ok(())
     }
 
     /// Execute a popped batch of tasks.
@@ -130,6 +135,7 @@ impl Writer {
         &mut self,
         batch: &[BatchTask],
         io_gate: Option<&IoGate>,
+        pool: &SharedPool,
     ) -> Result<()> {
         // Avoid retaining a huge arena after an unusually large single file.
         self.batch_arena.clear();
@@ -141,6 +147,9 @@ impl Writer {
 
         // Pass 1: pure-CPU compression OUTSIDE `io_gate`.
         for task in batch {
+            if pool.is_aborted() {
+                return Ok(());
+            }
             let prep = match task {
                 BatchTask::WriteFile { piece, .. }
                     if !piece.bytes().is_empty() && self.enc.is_some() =>
@@ -153,9 +162,16 @@ impl Writer {
             self.prepared.push(prep);
         }
 
+        if pool.is_aborted() {
+            return Ok(());
+        }
+
         // Pass 2: APFS syscalls INSIDE `io_gate`.
         let _permit = io_gate.map(IoGate::acquire);
         for (i, task) in batch.iter().enumerate() {
+            if pool.is_aborted() {
+                return Ok(());
+            }
             match task {
                 BatchTask::Mkdir { path } => self.do_mkdir(path)?,
                 BatchTask::EmptyFile { path, mode } => self.do_empty_file(path, *mode)?,
@@ -173,10 +189,29 @@ impl Writer {
         Ok(())
     }
 
+    fn recv_piece(rx: &Receiver<Piece>, pool: &SharedPool) -> Option<Piece> {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(p) => return Some(p),
+                Err(RecvTimeoutError::Timeout) => {
+                    if pool.is_aborted() {
+                        return None;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
     /// Execute a multi-piece streaming file. In compress mode, encodes all
     /// chunks from `task.rx` *outside* `io_gate` before opening the inode
     /// (opening immediately only if the encoder gives up mid-file).
-    pub(super) fn run_stream(&mut self, task: StreamTask, io_gate: Option<&IoGate>) -> Result<()> {
+    pub(super) fn run_stream(
+        &mut self,
+        task: StreamTask,
+        io_gate: Option<&IoGate>,
+        pool: &SharedPool,
+    ) -> Result<()> {
         let StreamTask {
             path,
             mode,
@@ -191,7 +226,7 @@ impl Writer {
             let mut plain_fd: Option<File> = None;
             let mut off = 0u64;
             let mut pre = prealloc;
-            while let Ok(piece) = rx.recv() {
+            while let Some(piece) = Self::recv_piece(&rx, pool) {
                 let bytes = piece.bytes();
                 if let Some(ref f) = plain_fd {
                     Self::pwrite_all(f, bytes, off)?;
@@ -223,6 +258,9 @@ impl Writer {
                     }
                 }
                 off += bytes.len() as u64;
+            }
+            if pool.is_aborted() {
+                return Ok(());
             }
             if let Some(f) = plain_fd {
                 prof::time(C::WClose, || drop(f));
@@ -270,7 +308,7 @@ impl Writer {
             let _ = preallocate(&f, prealloc);
         }
         let mut off = 0u64;
-        while let Ok(piece) = rx.recv() {
+        while let Some(piece) = Self::recv_piece(&rx, pool) {
             let bytes = piece.bytes();
             Self::pwrite_all(&f, bytes, off)?;
             off += bytes.len() as u64;
@@ -280,7 +318,7 @@ impl Writer {
     }
 
     fn do_mkdir(&mut self, rel: &Path) -> Result<()> {
-        self.fill_c_path(rel);
+        self.fill_c_path(rel)?;
         prof::time(C::WMkdir, || {
             // Fast path: raw libc::mkdir avoids std's CString heap alloc.
             // SAFETY: `self.c_path` is NUL-terminated.
@@ -319,7 +357,7 @@ impl Writer {
     /// reusable NUL-terminated `self.c_path` buffer (zero heap allocations).
     fn open_file_rel(&mut self, rel: &Path, open_mode: u32) -> Result<(File, bool)> {
         prof::count(K::Opens, 1);
-        self.fill_c_path(rel);
+        self.fill_c_path(rel)?;
         let open_c = |c_path: &[u8], flags: libc::c_int| -> Option<File> {
             let fd = prof::time(C::WOpen, || {
                 // SAFETY: `c_path` is NUL-terminated and valid for the duration of open(2).
@@ -438,5 +476,96 @@ impl Writer {
         }
         prof::time(C::WClose, || drop(f));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::pool::PoolConfig;
+    use crate::xz::SegBuf;
+    use std::sync::Arc;
+    use std::sync::mpsc::sync_channel;
+
+    fn test_pool() -> Arc<SharedPool> {
+        Arc::new(SharedPool::new(
+            PoolConfig {
+                nseg: 1,
+                readahead: 4,
+                low_water: 2,
+                max_writers: 2,
+                overflow_writers: 2,
+                max_queued_items: 16,
+                max_queued_bytes: 1 << 20,
+                batch_max: 8,
+                batch_bytes: 64 << 10,
+            },
+            None,
+        ))
+    }
+
+    #[test]
+    fn fill_c_path_rejects_interior_nul() {
+        let mut w = Writer::new(PathBuf::from("/tmp/xaea-test"), 0o022, false);
+        let err = w.fill_c_path(Path::new("a/b\0c")).unwrap_err();
+        assert!(err.to_string().contains("NUL"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn abort_drops_queued_streams_and_wakes_run_stream() {
+        // 1. A StreamTask still queued in stream_q when abort() fires has its
+        //    receiver dropped immediately so a blocked sender unblocks.
+        let pool = test_pool();
+        let (tx, rx) = sync_channel::<Piece>(1);
+        assert!(pool.push_stream(StreamTask {
+            path: Path::new("queued.bin").into(),
+            mode: 0o644,
+            size: 16,
+            prealloc: 0,
+            rx,
+        }));
+        let make_piece = |b: u8| Piece {
+            buf: SegBuf::from(vec![b; 8]),
+            start: 0,
+            end: 8,
+        };
+        tx.send(make_piece(1)).unwrap();
+        pool.abort();
+        assert!(
+            tx.send(make_piece(2)).is_err(),
+            "abort() must drop queued StreamTask receivers"
+        );
+
+        // 2. A worker already blocked inside run_stream() exits promptly on
+        //    pool.abort() even if the sender stays alive (parser-vs-worker deadlock).
+        let dir = std::env::temp_dir().join(format!("xaea-stream-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for compress in [false, true] {
+            let pool = test_pool();
+            let (tx, rx) = sync_channel::<Piece>(2);
+            tx.send(make_piece(b'a')).unwrap();
+            let task = StreamTask {
+                path: Path::new(if compress { "c.bin" } else { "p.bin" }).into(),
+                mode: 0o644,
+                size: 1024,
+                prealloc: 0,
+                rx,
+            };
+            let d = dir.clone();
+            let p = pool.clone();
+            let handle = std::thread::spawn(move || {
+                let mut w = Writer::new(d, 0o022, compress);
+                w.run_stream(task, None, &p)
+            });
+            // Keep `tx` alive across `abort()` to simulate the parser holding it.
+            std::thread::sleep(Duration::from_millis(30));
+            pool.abort();
+            handle.join().unwrap().unwrap();
+            drop(tx);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

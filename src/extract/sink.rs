@@ -81,6 +81,12 @@ impl DispatchSink {
     }
 
     /// End the current file record, checking it got all its bytes.
+    /// Drop any open streaming-file sender immediately on error so a worker
+    /// blocked in `run_stream` sees channel disconnect before `join()`.
+    pub(super) fn abort(&mut self) {
+        self.cur = None;
+    }
+
     pub(super) fn close_cur(&mut self) -> Result<()> {
         if let Some(c) = self.cur.take() {
             // Dropping `c.stream_tx` closes the multi-piece file's piece channel.

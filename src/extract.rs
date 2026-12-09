@@ -75,9 +75,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use writer::Writer;
 
 #[derive(Debug, Default)]
@@ -380,7 +380,7 @@ fn extract_body(
                         batch_buf = Vec::new();
                     }
                     Job::Stream(stask) => {
-                        let res = writer.run_stream(stask, io_gate.as_deref());
+                        let res = writer.run_stream(stask, io_gate.as_deref(), &pool);
                         pool.finish_write();
                         if let Err(e) = res {
                             pool.abort();
@@ -389,7 +389,7 @@ fn extract_body(
                         batch_buf = Vec::new();
                     }
                     Job::Batch(b) => {
-                        let res = writer.run_batch(&b, io_gate.as_deref());
+                        let res = writer.run_batch(&b, io_gate.as_deref(), &pool);
                         pool.finish_write();
                         if let Err(e) = res {
                             pool.abort();
@@ -416,7 +416,21 @@ fn extract_body(
         let mut pending: HashMap<usize, SegBuf> = HashMap::new();
         let mut expect = 0usize;
         while expect < nseg {
-            let (i, buf) = prof::time(C::PRecv, || drx.recv()).context("decoder thread died")??;
+            let (i, buf) = prof::time(C::PRecv, || {
+                loop {
+                    match drx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(msg) => break Ok(msg),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if pool.is_aborted() {
+                                break Err(anyhow::anyhow!("extraction aborted"));
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            break Err(anyhow::anyhow!("decoder thread died"));
+                        }
+                    }
+                }
+            })??;
             if i == expect {
                 prof::time(C::PFeed, || stream.feed(&buf))?;
                 pool.segment_consumed();
@@ -439,10 +453,12 @@ fn extract_body(
     let parser_done = prog.started.elapsed().as_secs_f64();
     let parse_res = parse_res.and_then(|()| sink.close_cur());
     if parse_res.is_err() {
+        sink.abort();
         pool.abort();
     } else {
         pool.close_work();
     }
+    drop(drx);
 
     // While all workers drain the remaining stream-phase work, run
     // link-independence analysis concurrently on this thread!

@@ -18,7 +18,7 @@ use crate::aa::Piece;
 use crate::prof::{self, C};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -84,7 +84,7 @@ impl Drop for IoPermit<'_> {
     fn drop(&mut self) {
         let mut g = self.0.active.lock().unwrap();
         *g -= 1;
-        self.0.in_flight.fetch_sub(1, Relaxed);
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
         self.0.cv.notify_one();
     }
 }
@@ -106,11 +106,11 @@ impl IoGate {
 
     #[inline]
     pub(super) fn in_flight(&self) -> usize {
-        self.in_flight.load(Relaxed)
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     pub(super) fn acquire(&self) -> IoPermit<'_> {
-        self.in_flight.fetch_add(1, Relaxed);
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
         let mut g = self.active.lock().unwrap();
         while *g >= self.cap {
             g = self.cv.wait(g).unwrap();
@@ -148,6 +148,7 @@ pub(super) struct PoolConfig {
 pub(super) struct SharedPool {
     cfg: PoolConfig,
     io_gate: Option<Arc<IoGate>>,
+    aborted: AtomicBool,
     state: Mutex<State>,
     cv_worker: Condvar,
     cv_parser: Condvar,
@@ -158,6 +159,7 @@ impl SharedPool {
         SharedPool {
             cfg,
             io_gate,
+            aborted: AtomicBool::new(false),
             state: Mutex::new(State {
                 stream_q: VecDeque::new(),
                 work_q: VecDeque::new(),
@@ -234,12 +236,29 @@ impl SharedPool {
         self.cv_worker.notify_all();
     }
 
+    #[inline]
+    pub(super) fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
     /// Abort everything on error so neither parser nor workers hang.
     pub(super) fn abort(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.aborted = true;
-        self.cv_worker.notify_all();
-        self.cv_parser.notify_all();
+        self.aborted.store(true, Ordering::Release);
+        let (dropped_streams, dropped_work) = {
+            let mut st = self.state.lock().unwrap();
+            st.aborted = true;
+            // Drop queued StreamTask receivers immediately so the parser never
+            // blocks in `tx.send()` waiting for a stream that will never run.
+            let streams = std::mem::take(&mut st.stream_q);
+            let work = std::mem::take(&mut st.work_q);
+            st.queued_items = 0;
+            st.queued_bytes = 0;
+            self.cv_worker.notify_all();
+            self.cv_parser.notify_all();
+            (streams, work)
+        };
+        drop(dropped_streams);
+        drop(dropped_work);
     }
 
     pub(super) fn finish_decode(&self) {
