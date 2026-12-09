@@ -16,6 +16,12 @@ report (non-zero exit if anything fails, so it is CI-usable):
   but only *warns*: a self-signed or privately-signed archive still gets
   full integrity verification — establish provenance yourself.
 
+`--no-checksums` skips only the per-segment SHA-256 pass over the *decompressed*
+bytes while keeping the signature, certificate chain, and root/cluster/segment
+HMAC checks. Every compressed byte on disk is still cryptographically
+authenticated before decoding; you trade away only post-decompression
+cross-checking against silent decoder bugs or in-RAM bit-flips during decode.
+
 `--no-verify` skips all of it; it exists for recovering damaged archives,
 not for speed. A tampered archive then extracts silently, but you can
 still validate an extracted Xcode yourself with

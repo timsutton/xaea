@@ -34,7 +34,9 @@
 //! per-segment SHA-256 checksums fail; both per-segment MACs (over the stored
 //! bytes, before decoding) and per-segment SHA-256 checksums (over the
 //! decoded bytes) run inline in the decoder threads so no unverified segment
-//! reaches the parser or filesystem. `--no-verify` skips all of it.
+//! reaches the parser or filesystem. `--no-checksums` skips only the decoded
+//! SHA-256 pass while keeping all signature/chain/MAC checks; `--no-verify`
+//! skips all of it.
 //!
 //! Memory: decoded buffers are bounded by the decoder channel (≈2× the
 //! decoder count in flight); writer queues add at most writers × queue(32)
@@ -150,9 +152,13 @@ pub struct Opts {
     /// Reserve each file's full length (fcntl/posix_fallocate) before the
     /// first write so APFS doesn't grow extents mid-blob.
     pub prealloc: bool,
-    /// Enforce MACs, signature/chain policy and per-segment checksums
-    /// (default on; `--no-verify` clears).
+    /// Enforce MACs and signature/chain policy (default on; `--no-verify`
+    /// clears).
     pub verify: bool,
+    /// Enforce per-segment SHA-256 checksums over decoded bytes when
+    /// `verify` is enabled (default on; `--no-checksums` or `--no-verify`
+    /// clears).
+    pub checksums: bool,
     /// LZMA implementation for segment decoding.
     pub decoder: XzDecoder,
     /// Store files with transparent APFS compression (decmpfs, LZBITMAP),
@@ -239,12 +245,14 @@ pub fn extract(env: &Envelope, src: &Path, opts: &Opts) -> Result<Stats> {
     // run inline in the decoder threads so every segment is verified before
     // its bytes reach the parser or filesystem.
     let main = if opts.verify {
-        anyhow::ensure!(
-            env.root.checksum == Checksum::Sha256,
-            "extract verification enforces SHA-256 segment checksums; this archive \
-             declares {} — use --no-verify to extract anyway",
-            env.root.checksum
-        );
+        if opts.checksums {
+            anyhow::ensure!(
+                env.root.checksum == Checksum::Sha256,
+                "extract verification enforces SHA-256 segment checksums; this archive \
+                 declares {} — use --no-checksums or --no-verify to extract anyway",
+                env.root.checksum
+            );
+        }
         Some(verify_upfront(env)?)
     } else {
         None
@@ -271,7 +279,7 @@ fn extract_body(
     let spc = env.root.segments_per_cluster;
     let segs: Arc<[SegInfo]> = env
         .segments()
-        .map(|s| SegInfo::new(&s, spc, opts.verify))
+        .map(|s| SegInfo::new(&s, spc, opts.verify, opts.verify && opts.checksums))
         .collect();
     let nseg = segs.len();
     let fh = Arc::new(File::open(src).with_context(|| format!("open {}", src.display()))?);

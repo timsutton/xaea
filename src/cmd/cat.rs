@@ -81,7 +81,7 @@ fn stream_member(
     let spc = env.root.segments_per_cluster;
     let segs: Arc<[SegInfo]> = env
         .segments()
-        .map(|s| SegInfo::new(&s, spc, !args.no_verify))
+        .map(|s| SegInfo::new(&s, spc, !args.no_verify, !args.no_verify))
         .collect();
     let nseg = segs.len();
     let fh = Arc::new(File::open(src).with_context(|| format!("open {}", src.display()))?);
