@@ -1,4 +1,4 @@
-//! Verification against the real Xcode 27.3 beta 2 archive.
+//! Verification against the real Xcode 27.3 Release Candidate archive.
 //!
 //! `#[ignore]`d by default (multi-GB file, minutes to verify). Run with:
 //!
@@ -19,7 +19,7 @@ use std::process::Command;
 #[ignore = "requires the multi-GB Xcode fixture; run with --ignored"]
 fn real_fixture_verifies_green() {
     let path = std::env::var("AEA_FIXTURE").map_or_else(
-        |_| PathBuf::from("fixtures/Xcode_27.3_beta_2.aea"),
+        |_| PathBuf::from("fixtures/Xcode_27.3_Release_Candidate.aea"),
         PathBuf::from,
     );
     if !path.exists() {
@@ -44,7 +44,7 @@ fn real_fixture_verifies_green() {
     assert_eq!(v["profile"], 0);
     assert_eq!(v["segments"], 624);
     assert_eq!(v["clusters"], 3);
-    assert_eq!(v["root"]["original_size"], 10_464_202_071u64);
+    assert_eq!(v["root"]["original_size"], 10_466_523_582u64);
 
     // Everything green, through Apple's own root.
     assert_eq!(check(&v, "root_mac_ok"), true);
