@@ -59,24 +59,28 @@ uploads the results of local builds.
 ## Remote execution
 
 Remote execution needs an endpoint, your scheduler's worker routing properties,
-and a target platform. `BUILD.bazel` provides `//:remote_linux_arm64`, which
-inherits `@rules_rs//rs/platforms:aarch64-unknown-linux-gnu` so the resolved
-crates select for the right libc; a config in `user.bazelrc` then looks like
-this, with your instance and worker properties filled in:
+and a target platform. Use the platform `rules_rs` publishes for the triple your
+workers run — it carries the libc constraint the resolved crates select on — and
+the matching `llvm` toolchain so C compilation and linking happen on the
+executor, which is what lets a macOS client build a Linux binary. A config in
+`user.bazelrc` then looks like this, with your instance and worker properties
+filled in:
 
 ```bazelrc
-build:remote_exec --remote_executor=grpc://localhost:8980
+build:remote_exec --remote_executor=grpcs://buildbarn.example.com:443
 build:remote_exec --remote_instance_name=<instance>
 build:remote_exec --remote_default_exec_properties=<key>=<value>
-build:remote_exec --platforms=//:remote_linux_arm64
-build:remote_exec --extra_execution_platforms=//:remote_linux_arm64
-build:remote_exec --extra_toolchains=@llvm//toolchain:linux_aarch64_to_linux_aarch64
+build:remote_exec --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-gnu
+build:remote_exec --extra_execution_platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-gnu
+build:remote_exec --extra_toolchains=@llvm//toolchain:linux_x86_64_to_linux_x86_64
 build:remote_exec --symlink_prefix=bazel-linux-
 ```
 
-The `llvm` toolchain supplies hermetic C compilation and linking on the
-executor, which is what lets a macOS client build a Linux binary. The
-`--symlink_prefix` keeps that output tree out of the way of local builds.
+`@rules_rs//rs/platforms` has a target per supported triple. The exec properties
+must match your workers exactly, and `--remote_default_exec_properties` may be
+repeated once per property. Define your own `platform` only if you need exec
+properties baked into it; inherit from a `rules_rs` triple platform so the libc
+constraints still line up.
 
 ```sh
 bazel build --config=remote_exec //:xaea
