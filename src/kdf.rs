@@ -3,6 +3,7 @@
 //! The AEA spec spells out a set of constants ("AEA_AMK" and friends), so we
 //! keep them here verbatim. See the spec for why.
 
+#[cfg(not(target_os = "macos"))]
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
@@ -18,11 +19,47 @@ fn hkdf(ikm: &[u8], salt: &[u8], info: &[u8]) -> Key {
 }
 
 /// `prefix || index` (little-endian), the info string of the indexed keys.
-fn indexed_info(prefix: &[u8], index: u32) -> Vec<u8> {
-    [prefix, &index.to_le_bytes()].concat()
+fn indexed_info<const N: usize>(prefix: &[u8; N], index: u32) -> [u8; 10] {
+    debug_assert_eq!(N, 6);
+    let mut buf = [0u8; 10];
+    buf[..6].copy_from_slice(prefix);
+    buf[6..10].copy_from_slice(&index.to_le_bytes());
+    buf
 }
 
 /// MAC calculation (kinnay FORMAT.md): HMAC-SHA256 over `salt || data || u64le(len(salt))`.
+#[cfg(target_os = "macos")]
+pub fn mac(key: &[u8], data: &[u8], salt: &[u8]) -> [u8; 32] {
+    #[repr(C)]
+    struct CCHmacContext {
+        ctx: [u32; 96],
+    }
+    const K_CC_HMAC_ALG_SHA256: u32 = 2;
+    unsafe extern "C" {
+        fn CCHmacInit(ctx: *mut CCHmacContext, alg: u32, key: *const u8, key_len: usize);
+        fn CCHmacUpdate(ctx: *mut CCHmacContext, data: *const u8, data_len: usize);
+        fn CCHmacFinal(ctx: *mut CCHmacContext, mac_out: *mut u8);
+    }
+    let len_bytes = (salt.len() as u64).to_le_bytes();
+    let mut ctx = std::mem::MaybeUninit::<CCHmacContext>::uninit();
+    let mut out = [0u8; 32];
+    // SAFETY: CommonCrypto HMAC-SHA256 context initialized before update/final.
+    unsafe {
+        CCHmacInit(ctx.as_mut_ptr(), K_CC_HMAC_ALG_SHA256, key.as_ptr(), key.len());
+        if !salt.is_empty() {
+            CCHmacUpdate(ctx.as_mut_ptr(), salt.as_ptr(), salt.len());
+        }
+        if !data.is_empty() {
+            CCHmacUpdate(ctx.as_mut_ptr(), data.as_ptr(), data.len());
+        }
+        CCHmacUpdate(ctx.as_mut_ptr(), len_bytes.as_ptr(), len_bytes.len());
+        CCHmacFinal(ctx.as_mut_ptr(), out.as_mut_ptr());
+    }
+    out
+}
+
+/// MAC calculation (kinnay FORMAT.md): HMAC-SHA256 over `salt || data || u64le(len(salt))`.
+#[cfg(not(target_os = "macos"))]
 pub fn mac(key: &[u8], data: &[u8], salt: &[u8]) -> [u8; 32] {
     let mut m = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
     m.update(salt);
@@ -108,7 +145,7 @@ mod tests {
 
     #[test]
     fn mac_layout_is_salt_data_len() {
-        use hmac::{KeyInit, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let k = [7u8; 32];
         let (d, s) = (b"hello".as_slice(), b"salt".as_slice());
         let mut manual: Vec<u8> = s.to_vec();

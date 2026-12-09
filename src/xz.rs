@@ -2,7 +2,8 @@
 //! straight into the buffer the writers will read.
 
 use anyhow::{Result, bail, ensure};
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Which LZMA (.xz) implementation decodes segments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -37,33 +38,113 @@ impl XzDecoder {
     }
 }
 
-/// A segment buffer: decoded bytes shared zero-copy between the parser and
-/// the writers (see `aa::Piece`).
-pub type SegBuf = Arc<[u8]>;
+/// Bounded pool of recycled segment buffers (eliminates per-segment 16 MiB
+/// `mmap`/`munmap`, page faults, and redundant zero-filling).
+fn seg_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XAEA_SEGPOOL")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .map_or(cfg!(target_os = "linux"), |v| v != 0)
+    })
+}
 
-/// Allocate a `len`-byte [`SegBuf`] and let `fill` write it in place through
-/// a raw pointer, so decoders write straight into the buffer the writers
-/// will read. Going through `Vec` -> `Box<[u8]>` -> `Arc::from` instead
-/// costs a second allocation and a full copy of every segment: `Arc` keeps
-/// its refcounts in front of the data, so it cannot adopt a `Box`'s
-/// allocation.
+fn seg_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+struct SegBufInner {
+    buf: Vec<u8>,
+    poolable: bool,
+}
+
+impl Drop for SegBufInner {
+    fn drop(&mut self) {
+        if self.poolable && self.buf.len() >= (1 << 20) && seg_pool_enabled() {
+            let mut g = seg_pool().lock().unwrap();
+            if g.len() < 48 {
+                let v = std::mem::take(&mut self.buf);
+                g.push(v);
+            }
+        }
+    }
+}
+
+/// A segment buffer: decoded bytes shared zero-copy between the parser and
+/// the writers (see `aa::Piece`). Recycles ≥ 1 MiB allocations on final drop.
+#[derive(Clone)]
+pub struct SegBuf(Arc<SegBufInner>);
+
+impl Deref for SegBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0.buf
+    }
+}
+
+impl AsRef<[u8]> for SegBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0.buf
+    }
+}
+
+impl From<Vec<u8>> for SegBuf {
+    fn from(buf: Vec<u8>) -> Self {
+        SegBuf(Arc::new(SegBufInner {
+            buf,
+            poolable: false,
+        }))
+    }
+}
+
+fn take_init_buf(len: usize) -> (Vec<u8>, bool) {
+    if len >= (1 << 20) && seg_pool_enabled() {
+        let mut g = seg_pool().lock().unwrap();
+        if let Some(pos) = g.iter().rposition(|v| v.len() == len) {
+            return (g.swap_remove(pos), true);
+        }
+    }
+    // `vec![0u8; len]` uses `alloc_zeroed` (demand-zero `calloc` for large
+    // allocations — avoids eager `write_bytes` double-touch before decode).
+    (vec![0u8; len], len >= (1 << 20))
+}
+
+/// Allocate or recycle an initialized `len`-byte [`SegBuf`] and let `fill`
+/// write into it in place (no `write_bytes` zeroing on recycled buffers).
+pub fn segbuf_filled_slice(
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<SegBuf> {
+    let (mut buf, poolable) = take_init_buf(len);
+    fill(&mut buf)?;
+    Ok(SegBuf(Arc::new(SegBufInner { buf, poolable })))
+}
+
+/// Allocate or recycle a `len`-byte [`SegBuf`] and let `fill` write it in
+/// place through a raw pointer.
 ///
 /// # Safety
 /// When `fill` returns `Ok`, it must have initialized all `len` bytes at
-/// the pointer it was given (and written nothing beyond them). On `Err` the
-/// buffer is dropped without being read.
+/// the pointer it was given (and written nothing beyond them).
 pub unsafe fn segbuf_filled(
     len: usize,
     fill: impl FnOnce(*mut u8) -> Result<()>,
 ) -> Result<SegBuf> {
-    let mut buf = Arc::<[u8]>::new_uninit_slice(len);
-    let dst = Arc::get_mut(&mut buf)
-        .expect("freshly allocated Arc is unique")
-        .as_mut_ptr()
-        .cast::<u8>();
-    fill(dst)?;
-    // SAFETY: per this function's contract, `fill` initialized every byte.
-    Ok(unsafe { buf.assume_init() })
+    if seg_pool_enabled() && len >= (1 << 20) {
+        let (mut buf, poolable) = take_init_buf(len);
+        fill(buf.as_mut_ptr())?;
+        return Ok(SegBuf(Arc::new(SegBufInner { buf, poolable })));
+    }
+    let mut buf = vec![0u8; len];
+    fill(buf.as_mut_ptr())?;
+    Ok(SegBuf(Arc::new(SegBufInner {
+        buf,
+        poolable: false,
+    })))
 }
 
 /// Decompress one standalone .xz-stream segment whose decoded size `orig`
@@ -147,24 +228,167 @@ fn is_trailing_garbage(e: &std::io::Error) -> bool {
         .is_some_and(|x| x.kind == XzErrorKind::TrailingGarbage)
 }
 
-/// lzma-turbo decode through its `XzReader` (the crate has no one-shot
-/// slice API; its slice-oriented readers need a seekable source or run
-/// threads of their own, and xaea already parallelizes across segments).
-/// Same acceptance as the liblzma path: exactly `orig` bytes out, the check
-/// skipped when the caller's SHA-256 follows. The reader's output goes
-/// through its own dictionary window (clamped to the block's declared size)
-/// and is copied into `dst`; `dst` is zeroed first because `Read` takes an
-/// initialized `&mut [u8]`.
+/// Fast path for single-block, bare-LZMA2 `.xz` streams with no check (or
+/// `ignore_check = true`) and declared compressed size — 100% of Apple's AEA
+/// segments. Reuses a thread-local `Lzma2Decoder` (avoiding an 8 MiB zeroed
+/// dictionary alloc+free per segment) and reads compressed bytes straight from
+/// `data` (avoiding `XzReader`'s 64 KiB `Source::buf` copy).
+///
+/// Returns `Ok(Some(()))` if handled, `Ok(None)` if the stream doesn't fit
+/// the fast path (fall back to `XzReader`), or `Err` on a definite stream error.
+fn try_lzma_turbo_fast(data: &[u8], out: &mut [u8], ignore_check: bool) -> Result<Option<()>> {
+    use lzma_turbo::crc::crc32;
+    use lzma_turbo::xz::block::{BlockHeader, header_size_from_first_byte};
+    use lzma_turbo::xz::stream::{
+        CheckType, STREAM_FOOTER_SIZE, STREAM_HEADER_SIZE, StreamFooter, StreamHeader,
+    };
+    use lzma_turbo::xz::vli;
+    use lzma_turbo::{FinishMode, Lzma2Decoder, Status};
+    use std::cell::RefCell;
+
+    if data.len() < STREAM_HEADER_SIZE + 8 + STREAM_FOOTER_SIZE {
+        return Ok(None);
+    }
+    let sh_bytes: &[u8; STREAM_HEADER_SIZE] = &data[..STREAM_HEADER_SIZE].try_into().unwrap();
+    let Ok(sh) = StreamHeader::parse(sh_bytes) else {
+        return Ok(None);
+    };
+    if !ignore_check && sh.flags.check != CheckType::None {
+        return Ok(None);
+    }
+    let check_size = sh.flags.check.size();
+    let Some(bh_size) = header_size_from_first_byte(data[STREAM_HEADER_SIZE]) else {
+        return Ok(None);
+    };
+    let bh_end = STREAM_HEADER_SIZE + bh_size;
+    if bh_end > data.len() {
+        return Ok(None);
+    }
+    let Ok(bh) = BlockHeader::parse(&data[STREAM_HEADER_SIZE..bh_end]) else {
+        return Ok(None);
+    };
+    if !bh.chain.is_plain_lzma2() {
+        return Ok(None);
+    }
+    let Some(comp_size) = bh.compressed_size else {
+        return Ok(None);
+    };
+    if let Some(uncomp) = bh.uncompressed_size
+        && uncomp != out.len() as u64
+    {
+        return Ok(None);
+    }
+    let comp_len = usize::try_from(comp_size).unwrap_or(usize::MAX);
+    let Some(comp_end) = bh_end.checked_add(comp_len) else {
+        return Ok(None);
+    };
+    let pad_len = (4 - (comp_len % 4)) % 4;
+    let Some(idx_start) = comp_end
+        .checked_add(pad_len)
+        .and_then(|v| v.checked_add(check_size))
+    else {
+        return Ok(None);
+    };
+    if idx_start >= data.len() {
+        return Ok(None);
+    }
+    // Block padding must be null bytes.
+    if data[comp_end..comp_end + pad_len].iter().any(|&b| b != 0) {
+        return Ok(None);
+    }
+    // Must be a 1-block stream: index indicator 0x00, count == 1.
+    if data[idx_start] != 0x00 {
+        return Ok(None);
+    }
+    let mut pos = idx_start + 1;
+    let Ok(count) = vli::decode_at(data, &mut pos) else {
+        return Ok(None);
+    };
+    if count != 1 {
+        return Ok(None);
+    }
+    let Ok(idx_unpadded) = vli::decode_at(data, &mut pos) else {
+        return Ok(None);
+    };
+    let Ok(idx_uncomp) = vli::decode_at(data, &mut pos) else {
+        return Ok(None);
+    };
+    let expect_unpadded = bh_size as u64 + comp_size + check_size as u64;
+    if idx_unpadded != expect_unpadded || idx_uncomp != out.len() as u64 {
+        return Ok(None);
+    }
+    while !(pos - idx_start).is_multiple_of(4) {
+        if data.get(pos) != Some(&0) {
+            return Ok(None);
+        }
+        pos += 1;
+    }
+    if pos + 4 + STREAM_FOOTER_SIZE > data.len() {
+        return Ok(None);
+    }
+    let idx_crc_stored = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+    if crc32(&data[idx_start..pos]) != idx_crc_stored {
+        return Ok(None);
+    }
+    let idx_size = (pos + 4 - idx_start) as u64;
+    let foot_start = pos + 4;
+    let foot_bytes: &[u8; STREAM_FOOTER_SIZE] =
+        &data[foot_start..foot_start + STREAM_FOOTER_SIZE]
+            .try_into()
+            .unwrap();
+    let Ok(footer) = StreamFooter::parse(foot_bytes) else {
+        return Ok(None);
+    };
+    if footer.flags.raw != sh.flags.raw || footer.index_size != idx_size {
+        return Ok(None);
+    }
+
+    // All structural checks passed! Decode LZMA2 with a thread-local reusable decoder.
+    thread_local! {
+        static DEC: RefCell<Option<(u8, u32, Lzma2Decoder)>> = const { RefCell::new(None) };
+    }
+    let dict_prop = bh.chain.dict_prop;
+    let cap = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let comp_slice = &data[bh_end..comp_end];
+    let prog = DEC.with_borrow_mut(|slot| -> Result<_> {
+        let need_new = match slot {
+            Some((dp, c, _)) => *dp != dict_prop || *c < cap,
+            None => true,
+        };
+        if need_new {
+            let d = Lzma2Decoder::new_capped(dict_prop, cap)
+                .map_err(|e| anyhow::anyhow!("xz decode: {e}"))?;
+            *slot = Some((dict_prop, cap, d));
+        }
+        let (_, _, dec) = slot.as_mut().unwrap();
+        dec.reset();
+        dec.decode(comp_slice, out, FinishMode::End)
+            .map_err(|e| anyhow::anyhow!("xz decode: {e}"))
+    })?;
+    ensure!(
+        prog.status == Status::FinishedWithMark
+            && prog.read == comp_slice.len()
+            && prog.written == out.len(),
+        "xz decode incomplete ({:?}, read {}/{}, wrote {}/{})",
+        prog.status,
+        prog.read,
+        comp_slice.len(),
+        prog.written,
+        out.len()
+    );
+    Ok(Some(()))
+}
+
+/// lzma-turbo decode: fast reusable-decoder path for single-block bare-LZMA2
+/// streams (100% of Apple's segments), falling back to `XzReader` for
+/// multi-block, filtered, or xz-check-verified streams.
 fn lzma_turbo_decode(data: &[u8], orig: usize, ignore_check: bool) -> Result<SegBuf> {
     use lzma_turbo::xz::{XzOptions, XzReader};
     use std::io::Read;
-    let fill = |dst: *mut u8| -> Result<()> {
-        // SAFETY: `dst` points to `orig` writable bytes; zeroing them makes
-        // the slice fully initialized before it is created.
-        let out = unsafe {
-            std::ptr::write_bytes(dst, 0, orig);
-            std::slice::from_raw_parts_mut(dst, orig)
-        };
+    segbuf_filled_slice(orig, |out| {
+        if try_lzma_turbo_fast(data, out, ignore_check)?.is_some() {
+            return Ok(());
+        }
         let opts = XzOptions::default()
             .with_checks(!ignore_check)
             .with_concatenated(false);
@@ -183,9 +407,7 @@ fn lzma_turbo_decode(data: &[u8], orig: usize, ignore_check: bool) -> Result<Seg
             Err(e) => bail!("xz decode: {e}"),
         }
         Ok(())
-    };
-    // SAFETY: `fill` returns Ok only after writing all `orig` bytes.
-    unsafe { segbuf_filled(orig, fill) }
+    })
 }
 
 #[cfg(target_os = "macos")]

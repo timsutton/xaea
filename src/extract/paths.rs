@@ -9,10 +9,29 @@ use std::path::{Component, Path, PathBuf};
 /// `Xcode-beta.app/…/SharedFrameworks -> ../../../SystemFrameworks`, whose
 /// target never lands in the archive; symlinks keep the *original* target so
 /// in-root links resolve exactly as Apple's tool produces).
+/// Fast check: true when `rel` is already a canonical relative path with only
+/// normal components (no leading/trailing `/`, no `//`, no `.` or `..` segments).
+#[inline]
+fn is_clean_relative(rel: &str) -> bool {
+    let b = rel.as_bytes();
+    if b.is_empty() || b[0] == b'/' || b[b.len() - 1] == b'/' {
+        return false;
+    }
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+    }
+    true
+}
+
 fn clamp(rel: &str) -> Result<PathBuf> {
     ensure!(!rel.is_empty(), "empty path");
     ensure!(!rel.starts_with('/'), "absolute path");
-    let mut out = PathBuf::new();
+    if is_clean_relative(rel) {
+        return Ok(PathBuf::from(rel));
+    }
+    let mut out = PathBuf::with_capacity(rel.len());
     for c in Path::new(rel).components() {
         match c {
             Component::Normal(_) => out.push(c.as_os_str()),
@@ -33,6 +52,14 @@ fn clamp(rel: &str) -> Result<PathBuf> {
 pub(crate) fn sanitize(p: &[u8]) -> Result<PathBuf> {
     let s = std::str::from_utf8(p).context("non-UTF8 path")?;
     clamp(s)
+}
+
+pub(crate) fn sanitize_boxed(p: &[u8]) -> Result<Box<Path>> {
+    let s = std::str::from_utf8(p).context("non-UTF8 path")?;
+    if is_clean_relative(s) {
+        return Ok(Path::new(s).into());
+    }
+    Ok(clamp(s)?.into_boxed_path())
 }
 
 pub(super) fn link_target(s: &[u8]) -> Result<String> {

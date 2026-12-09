@@ -42,7 +42,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         .with_exit(Exit::Extraction)?;
     let decoders = args
         .jobs
-        .unwrap_or_else(|| default_decoders(cores, compress));
+        .unwrap_or_else(|| default_decoders(cores, compress, args.dry_run));
     let opts = extract::Opts {
         out: out.to_path_buf(),
         dry: args.dry_run,
@@ -104,8 +104,10 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
 /// and APFS xattr writes, so halving decoders to `cores / 2` avoids starving
 /// writers of P-cores (M4 Max 16c: `j=8` beats `j=15` by −0.66 s / −7.2% wall
 /// and −0.85 GiB peak RSS across 6/6 interleaved rounds).
-fn default_decoders(cores: usize, compress: bool) -> usize {
-    if compress {
+fn default_decoders(cores: usize, compress: bool, dry: bool) -> usize {
+    if dry {
+        cores.max(2)
+    } else if compress {
         (cores / 2).max(2)
     } else {
         cores.saturating_sub(1).max(2)
@@ -118,15 +120,16 @@ mod tests {
 
     #[test]
     fn default_decoders_scales_with_mode_and_cores() {
-        assert_eq!(default_decoders(16, false), 15);
-        assert_eq!(default_decoders(16, true), 8);
-        assert_eq!(default_decoders(14, false), 13);
-        assert_eq!(default_decoders(14, true), 7);
-        assert_eq!(default_decoders(8, false), 7);
-        assert_eq!(default_decoders(8, true), 4);
-        assert_eq!(default_decoders(2, false), 2);
-        assert_eq!(default_decoders(2, true), 2);
-        assert_eq!(default_decoders(1, false), 2);
-        assert_eq!(default_decoders(1, true), 2);
+        assert_eq!(default_decoders(16, false, false), 15);
+        assert_eq!(default_decoders(16, true, false), 8);
+        assert_eq!(default_decoders(14, false, false), 13);
+        assert_eq!(default_decoders(14, true, false), 7);
+        assert_eq!(default_decoders(14, false, true), 14);
+        assert_eq!(default_decoders(8, false, false), 7);
+        assert_eq!(default_decoders(8, true, false), 4);
+        assert_eq!(default_decoders(2, false, false), 2);
+        assert_eq!(default_decoders(2, true, false), 2);
+        assert_eq!(default_decoders(1, false, false), 2);
+        assert_eq!(default_decoders(1, true, false), 2);
     }
 }

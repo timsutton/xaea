@@ -68,6 +68,27 @@ fn verify_mac(data: &[u8], sg: &SegInfo, ckeys: Option<&[Key]>, index: usize) ->
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+    }
+    if let Ok(len) = u32::try_from(data.len()) {
+        let mut md = [0u8; 32];
+        // SAFETY: `data` is valid for `len` bytes and `md` is 32 writable bytes.
+        unsafe {
+            CC_SHA256(data.as_ptr(), len, md.as_mut_ptr());
+        }
+        return md;
+    }
+    Sha256::digest(data).into()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 /// Decode one segment (pread stored bytes into a reusable per-thread scratch
 /// buffer, verify its HMAC-SHA256 inline, LZMA-decode to `orig`) and, when
 /// verifying, check the SHA-256 of the *decoded* bytes (the AEA checksum
@@ -84,17 +105,9 @@ pub(crate) fn decode_segment(
     // copy; see xz::segbuf_filled).
     let buf = if sg.comp == sg.orig {
         let len = sg.orig as usize;
-        let fill = |dst: *mut u8| -> Result<()> {
-            // SAFETY: `dst` points to `len` writable bytes. Zeroing them
-            // first makes the `&mut [u8]` handed to pread fully initialized.
-            let s = unsafe {
-                std::ptr::write_bytes(dst, 0, len);
-                std::slice::from_raw_parts_mut(dst, len)
-            };
+        let buf = xz::segbuf_filled_slice(len, |s| {
             prof::time(C::DPread, || read_pread_into(fh, sg.off, s))
-        };
-        // SAFETY: `fill` initialized all `len` bytes (zeroed, then read).
-        let buf = unsafe { xz::segbuf_filled(len, fill)? };
+        })?;
         verify_mac(&buf[..], sg, ckeys, index)?;
         buf
     } else {
@@ -110,7 +123,7 @@ pub(crate) fn decode_segment(
         })?
     };
     if let Some(want) = sg.cksum {
-        let got: [u8; 32] = prof::time(C::DSha, || Sha256::digest(&buf[..]).into());
+        let got: [u8; 32] = prof::time(C::DSha, || sha256_digest(&buf[..]));
         ensure!(
             got == want,
             "checksum mismatch for segment {index} (corrupt or tampered archive)"

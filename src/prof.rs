@@ -20,6 +20,10 @@ pub enum C {
     /// Decoder: SHA-256 of the decoded segment.
     DSha,
     /// Decoder: blocked handing the result to the parser.
+    #[cfg_attr(
+        not(feature = "profile"),
+        expect(dead_code, reason = "timeline column kept for prof_trace.py")
+    )]
     DSend,
     /// Parser: waiting for the next decoded segment.
     PRecv,
@@ -87,6 +91,7 @@ mod on {
         COUNT[k as usize].fetch_add(n, Relaxed);
     }
 
+    #[expect(dead_code, reason = "kept for profiling queue-depth experiments")]
     pub fn depth(var: &str, default: usize) -> usize {
         std::env::var(var)
             .ok()
@@ -230,6 +235,7 @@ mod off {
     #[inline(always)]
     pub fn count(_: K, _: u64) {}
     #[inline(always)]
+    #[expect(dead_code, reason = "kept for profiling queue-depth experiments")]
     pub fn depth(_: &str, default: usize) -> usize {
         default
     }
