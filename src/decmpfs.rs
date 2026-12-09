@@ -71,12 +71,12 @@ const TYPE_LZ4_RSRC: u32 = 16;
 /// APFS transparent compression (`decmpfs`) algorithm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CompressAlgo {
-    /// Default; matches Apple's extractor (macOS 12+)
+    /// Default; matches Apple's extractor
     #[default]
     Lzbitmap,
     /// ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
     Lz4,
-    /// ~7% less disk space than lzbitmap at slower extraction speed (macOS 10.11+)
+    /// ~7% less disk space than lzbitmap at slower extraction speed
     Lzfse,
 }
 
