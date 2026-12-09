@@ -1,5 +1,4 @@
-//! Transparent filesystem compression (decmpfs) for extracted files, written
-//! the way Apple's `archiveutil extractXcodeAEA` writes them.
+//! Transparent filesystem compression (decmpfs) for extracted files.
 //!
 //! On APFS/HFS+ a file can keep its contents compressed on disk and have the
 //! kernel decompress them on read. Such a file has an empty data fork, the
@@ -9,12 +8,21 @@
 //! None of this is documented API, but the layout has been stable for over a
 //! decade (`ditto --hfsCompression`, `afsctool` and `unxip` write it too).
 //!
-//! Apple's extractor uses LZBITMAP, which encodes about twice as fast as LZFSE
-//! for a slightly worse ratio. We do the same, and match the policy measured on
-//! its Xcode 27.3 b2 output (see doc/FORMAT-NOTES.md):
+//! Supported algorithms (`--compress-algo`):
 //!
-//! * **type 13** (LZBITMAP, inline): files that fit in one 64 KiB chunk whose
-//!   encoded chunk plus the 16-byte header is ≤ 3802 bytes (XNU's
+//! * **`lzbitmap`** (default, types **13 / 14**, macOS 12+): what Apple's
+//!   `archiveutil extractXcodeAEA` writes; balanced speed and ~61% disk
+//!   savings on Xcode;
+//! * **`lz4`** (types **15 / 16**, macOS 27+): ~3.2× faster encoding and
+//!   faster kernel decompression on read, at the cost of ~20% more disk space
+//!   than `lzbitmap` (still ~54% smaller than uncompressed);
+//! * **`lzfse`** (types **11 / 12**, macOS 10.11+): ~7% smaller on disk than
+//!   `lzbitmap` at ~0.5× encoding speed, and supported on older macOS.
+//!
+//! Layout rules (shared across all three codecs):
+//!
+//! * **odd type** (inline): files that fit in one 64 KiB chunk whose encoded
+//!   chunk plus the 16-byte header is ≤ 3802 bytes (XNU's
 //!   `MAX_DECMPFS_XATTR_SIZE`). For files already ≤ 4 KiB (one APFS block),
 //!   APFS embeds xattrs ≤ 128 bytes inside the B-tree (`st_blocks = 0`) and
 //!   spills ≥ 129 bytes to a full 4 KiB extent (`st_blocks = 8`, identical to
@@ -22,9 +30,9 @@
 //!   blocks, no encode call) and 112..=4096 B files are stored inline only
 //!   when they compress to ≤ 128 B total — otherwise left plain to save
 //!   `fsetxattr` + `fchflags` syscalls at identical disk usage;
-//! * **type 14** (LZBITMAP, resource fork): everything else. The fork is a
-//!   table of `n + 1` little-endian u32 offsets followed by the `n` chunks,
-//!   each the encoding of 64 KiB of the file (the last one shorter);
+//! * **even type** (resource fork): everything else. The fork is a table of
+//!   `n + 1` little-endian u32 offsets followed by the `n` chunks, each the
+//!   encoding of 64 KiB of the file (the last one shorter);
 //! * a chunk that doesn't shrink is stored as `0xFF` followed by the raw bytes;
 //! * a file whose fork would not save at least one 4 KiB block stays a plain
 //!   file (mostly `.pkg`, `.car` and PNG payloads).
@@ -50,8 +58,68 @@ const HEADER_LEN: usize = 16;
 const BLOCK: u64 = 4096;
 /// Chunk prefix for "stored, not compressed".
 const RAW_MARK: u8 = 0xFF;
-const TYPE_INLINE: u32 = 13;
-const TYPE_RSRC: u32 = 14;
+const TYPE_LZFSE_INLINE: u32 = 11;
+const TYPE_LZFSE_RSRC: u32 = 12;
+const TYPE_LZBITMAP_INLINE: u32 = 13;
+const TYPE_LZBITMAP_RSRC: u32 = 14;
+const TYPE_LZ4_INLINE: u32 = 15;
+const TYPE_LZ4_RSRC: u32 = 16;
+
+/// APFS transparent compression (`decmpfs`) algorithm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompressAlgo {
+    /// LZBITMAP (decmpfs types 13/14, macOS 12+; matches Apple's extractor)
+    #[default]
+    Lzbitmap,
+    /// LZ4 (decmpfs types 15/16, macOS 27+; faster extraction at ~20% higher disk usage)
+    Lz4,
+    /// LZFSE (decmpfs types 11/12, macOS 10.11+; ~7% smaller on disk, slower extraction)
+    Lzfse,
+}
+
+impl CompressAlgo {
+    pub fn name(self) -> &'static str {
+        match self {
+            CompressAlgo::Lzbitmap => "lzbitmap",
+            CompressAlgo::Lz4 => "lz4",
+            CompressAlgo::Lzfse => "lzfse",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn alg_id(self) -> i32 {
+        match self {
+            CompressAlgo::Lzbitmap => ffi::LZBITMAP,
+            CompressAlgo::Lz4 => ffi::LZ4,
+            CompressAlgo::Lzfse => ffi::LZFSE,
+        }
+    }
+
+    fn type_inline(self) -> u32 {
+        match self {
+            CompressAlgo::Lzbitmap => TYPE_LZBITMAP_INLINE,
+            CompressAlgo::Lz4 => TYPE_LZ4_INLINE,
+            CompressAlgo::Lzfse => TYPE_LZFSE_INLINE,
+        }
+    }
+
+    fn type_rsrc(self) -> u32 {
+        match self {
+            CompressAlgo::Lzbitmap => TYPE_LZBITMAP_RSRC,
+            CompressAlgo::Lz4 => TYPE_LZ4_RSRC,
+            CompressAlgo::Lzfse => TYPE_LZFSE_RSRC,
+        }
+    }
+
+    fn min_os_hint(self) -> &'static str {
+        match self {
+            CompressAlgo::Lzbitmap => "macOS 12 or later",
+            CompressAlgo::Lz4 => "macOS 27 or later",
+            CompressAlgo::Lzfse => "macOS 10.11 or later",
+        }
+    }
+}
+
 /// After this many input bytes, give up on a file that has saved < 2%:
 /// archives, images and the large `.pkg` payloads never get better, and
 /// encoding them only to decode them again is wasted CPU.
@@ -59,8 +127,12 @@ const GIVE_UP_AFTER: u64 = 2 << 20;
 
 #[cfg(target_os = "macos")]
 mod ffi {
+    /// COMPRESSION_LZ4 (<compression.h>, macOS 10.11+; decmpfs type 15/16 on macOS 27+).
+    pub const LZ4: i32 = 0x100;
     /// COMPRESSION_LZBITMAP (<compression.h>, macOS 12+; decmpfs type 13/14).
     pub const LZBITMAP: i32 = 0x702;
+    /// COMPRESSION_LZFSE (<compression.h>, macOS 10.11+; decmpfs type 11/12).
+    pub const LZFSE: i32 = 0x801;
 
     #[link(name = "compression")]
     unsafe extern "C" {
@@ -85,12 +157,18 @@ mod ffi {
 }
 
 /// Encode `src` into uninitialized `dst` of `dst_len` bytes; 0 when it does
-/// not fit (or the OS lacks LZBITMAP).
+/// not fit (or the OS lacks the requested codec).
 ///
 /// # Safety
 /// `dst` must be valid for writes of `dst_len` bytes (need not be initialized).
 #[cfg(target_os = "macos")]
-unsafe fn encode_raw(dst: *mut u8, dst_len: usize, src: &[u8], scratch: &mut [u8]) -> usize {
+unsafe fn encode_raw(
+    algo: CompressAlgo,
+    dst: *mut u8,
+    dst_len: usize,
+    src: &[u8],
+    scratch: &mut [u8],
+) -> usize {
     // SAFETY: caller guarantees `dst` is valid for writes of `dst_len` bytes;
     // `src` and `scratch` are valid for their lengths, and `scratch` is sized
     // per `compression_encode_scratch_buffer_size`.
@@ -101,13 +179,13 @@ unsafe fn encode_raw(dst: *mut u8, dst_len: usize, src: &[u8], scratch: &mut [u8
             src.as_ptr(),
             src.len(),
             scratch.as_mut_ptr().cast(),
-            ffi::LZBITMAP,
+            algo.alg_id(),
         )
     }
 }
 
 #[cfg(target_os = "macos")]
-fn decode_buf(dst: &mut [u8], src: &[u8]) -> usize {
+fn decode_buf(algo: CompressAlgo, dst: &mut [u8], src: &[u8]) -> usize {
     // SAFETY: both pointers are valid for the lengths passed; a null scratch
     // makes libcompression allocate its own.
     unsafe {
@@ -117,27 +195,27 @@ fn decode_buf(dst: &mut [u8], src: &[u8]) -> usize {
             src.as_ptr(),
             src.len(),
             std::ptr::null_mut(),
-            ffi::LZBITMAP,
+            algo.alg_id(),
         )
     }
 }
 
 #[cfg(target_os = "macos")]
-fn scratch_size() -> usize {
+fn scratch_size(algo: CompressAlgo) -> usize {
     // SAFETY: no preconditions.
-    unsafe { ffi::compression_encode_scratch_buffer_size(ffi::LZBITMAP) }
+    unsafe { ffi::compression_encode_scratch_buffer_size(algo.alg_id()) }
 }
 
 #[cfg(not(target_os = "macos"))]
-unsafe fn encode_raw(_: *mut u8, _: usize, _: &[u8], _: &mut [u8]) -> usize {
+unsafe fn encode_raw(_: CompressAlgo, _: *mut u8, _: usize, _: &[u8], _: &mut [u8]) -> usize {
     0
 }
 #[cfg(not(target_os = "macos"))]
-fn decode_buf(_: &mut [u8], _: &[u8]) -> usize {
+fn decode_buf(_: CompressAlgo, _: &mut [u8], _: &[u8]) -> usize {
     0
 }
 #[cfg(not(target_os = "macos"))]
-fn scratch_size() -> usize {
+fn scratch_size(_: CompressAlgo) -> usize {
     0
 }
 
@@ -276,6 +354,7 @@ pub enum ArenaPrepared {
 /// `spill` part-way). Holds one file's compressed bytes in memory, which
 /// for an Xcode tree is at most a few tens of MiB.
 pub struct Encoder {
+    algo: CompressAlgo,
     scratch: Vec<u8>,
     /// Bytes of the current chunk not yet encoded (only when a chunk spans
     /// two pushes).
@@ -290,14 +369,15 @@ pub struct Encoder {
 
 impl Default for Encoder {
     fn default() -> Self {
-        Self::new()
+        Self::new(CompressAlgo::default())
     }
 }
 
 impl Encoder {
-    pub fn new() -> Self {
+    pub fn new(algo: CompressAlgo) -> Self {
         Encoder {
-            scratch: vec![0u8; scratch_size().max(1)],
+            algo,
+            scratch: vec![0u8; scratch_size(algo).max(1)],
             stage: Vec::with_capacity(CHUNK),
             rsrc: Vec::new(),
             nchunks: 0,
@@ -380,6 +460,7 @@ impl Encoder {
         // returns the initialized byte count (or 0 on overflow).
         let n = unsafe {
             encode_raw(
+                self.algo,
                 spare.as_mut_ptr().cast::<u8>(),
                 src.len(),
                 src,
@@ -390,7 +471,7 @@ impl Encoder {
             self.rsrc.push(RAW_MARK);
             self.rsrc.extend_from_slice(src);
         } else {
-            assert!(n <= src.len(), "LZBITMAP encoder overran output buffer");
+            assert!(n <= src.len(), "decmpfs encoder overran output buffer");
             // SAFETY: `encode_raw` initialized `n` bytes starting at `start`.
             unsafe { self.rsrc.set_len(start + n) };
         }
@@ -416,7 +497,7 @@ impl Encoder {
                 let total = HEADER_LEN + 1 + data.len();
                 arena.reserve(total);
                 arena.extend_from_slice(b"fpmc");
-                arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+                arena.extend_from_slice(&self.algo.type_inline().to_le_bytes());
                 arena.extend_from_slice(&size.to_le_bytes());
                 arena.push(RAW_MARK);
                 arena.extend_from_slice(data);
@@ -431,12 +512,13 @@ impl Encoder {
             let off = arena.len();
             arena.reserve(HEADER_LEN + EMBED_TRY_CAP);
             arena.extend_from_slice(b"fpmc");
-            arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+            arena.extend_from_slice(&self.algo.type_inline().to_le_bytes());
             arena.extend_from_slice(&size.to_le_bytes());
             let spare = arena.spare_capacity_mut();
             // SAFETY: reserved HEADER_LEN + EMBED_TRY_CAP bytes; spare has >= EMBED_TRY_CAP bytes.
             let n = prof::time(C::WCompress, || unsafe {
                 encode_raw(
+                    self.algo,
                     spare.as_mut_ptr().cast::<u8>(),
                     EMBED_TRY_CAP,
                     data,
@@ -470,7 +552,7 @@ impl Encoder {
             let total = HEADER_LEN + payload.len();
             arena.reserve(total);
             arena.extend_from_slice(b"fpmc");
-            arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+            arena.extend_from_slice(&self.algo.type_inline().to_le_bytes());
             arena.extend_from_slice(&size.to_le_bytes());
             arena.extend_from_slice(payload);
             return Ok(ArenaPrepared::Inline { off, len: total });
@@ -529,7 +611,7 @@ impl Encoder {
                 let rsrc = &arena[off..off + len];
                 let mut header = [0u8; HEADER_LEN];
                 header[..4].copy_from_slice(b"fpmc");
-                header[4..8].copy_from_slice(&TYPE_RSRC.to_le_bytes());
+                header[4..8].copy_from_slice(&self.algo.type_rsrc().to_le_bytes());
                 header[8..].copy_from_slice(&orig_size.to_le_bytes());
                 let stored = prof::time(C::WStore, || {
                     fsetxattr(f, c"com.apple.ResourceFork", rsrc, fresh).is_ok()
@@ -569,7 +651,7 @@ impl Encoder {
             MAX_INLINE_XATTR
         };
         if self.nchunks == 1 && HEADER_LEN + (end - table) <= inline_limit {
-            header[4..8].copy_from_slice(&TYPE_INLINE.to_le_bytes());
+            header[4..8].copy_from_slice(&self.algo.type_inline().to_le_bytes());
             let payload = &self.rsrc[table..end];
             let total = HEADER_LEN + payload.len();
             let mut x = [0u8; MAX_INLINE_XATTR];
@@ -592,7 +674,7 @@ impl Encoder {
             "resource fork too large ({end} bytes)"
         );
         self.rsrc[self.nchunks * 4..table].copy_from_slice(&(end as u32).to_le_bytes());
-        header[4..8].copy_from_slice(&TYPE_RSRC.to_le_bytes());
+        header[4..8].copy_from_slice(&self.algo.type_rsrc().to_le_bytes());
         // Fork first, then the header, then the flag: until the flag is set
         // the file reads as empty, never as half-built.
         if fsetxattr(f, c"com.apple.ResourceFork", &self.rsrc, fresh).is_ok()
@@ -623,7 +705,7 @@ impl Encoder {
             let plain: &[u8] = if enc.first() == Some(&RAW_MARK) {
                 &enc[1..]
             } else {
-                let n = decode_buf(&mut buf[..want], enc);
+                let n = decode_buf(self.algo, &mut buf[..want], enc);
                 ensure!(n == want, "decmpfs round trip failed in chunk {i}");
                 &buf[..want]
             };
@@ -647,22 +729,25 @@ impl Encoder {
     }
 }
 
-/// Check, once per extraction, that `dir`'s volume stores and reads back an
-/// LZBITMAP-compressed file (both layouts). Fails on non-APFS/HFS+ volumes,
-/// on network shares that drop the flag, and on macOS releases without
-/// LZBITMAP. Leaves nothing behind.
-pub fn probe(dir: &Path) -> Result<()> {
+/// Check, once per extraction, that `dir`'s volume and kernel store and read
+/// back a compressed file using `algo` (both inline and resource-fork layouts).
+/// Fails on non-APFS/HFS+ volumes, on network shares that drop the flag, and on
+/// macOS releases whose kernel does not support `algo`. Leaves nothing behind.
+pub fn probe(dir: &Path, algo: CompressAlgo) -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("transparent compression is only available on macOS");
     }
-    // Compressible, and two chunks long so it exercises the resource fork.
+    // Compressible, two chunks long for the resource-fork test, and a 5 KiB
+    // prefix (> 4 KiB block, < 3802 B compressed) that actually exercises
+    // compressed inline decompression (not 0xFF raw storage) for every codec.
     let data: Vec<u8> = (0..CHUNK + 4000)
         .map(|i| b"xaea decmpfs probe "[i % 19])
         .collect();
-    let mut enc = Encoder::new();
-    for (k, body) in [&data[..], &data[..100]].into_iter().enumerate() {
+    let mut enc = Encoder::new(algo);
+    for (k, body) in [&data[..], &data[..5000]].into_iter().enumerate() {
         let p = dir.join(format!(
-            ".xaea-compression-probe-{}-{k}",
+            ".xaea-compression-probe-{}-{}-{k}",
+            algo.name(),
             std::process::id()
         ));
         let r = (|| -> Result<()> {
@@ -675,16 +760,20 @@ pub fn probe(dir: &Path) -> Result<()> {
             enc.push(body)?;
             ensure!(
                 k > 0 || enc.rsrc.len() < body.len() / 2,
-                "LZBITMAP is unavailable (macOS 12 or later is required)"
+                "{} is unavailable ({} is required)",
+                algo.name(),
+                algo.min_os_hint()
             );
             ensure!(
                 enc.finish(&f, None, true)? == Outcome::Compressed,
-                "the volume does not accept compressed files"
+                "the volume does not accept {} compressed files",
+                algo.name()
             );
             drop(f);
             ensure!(
                 std::fs::read(&p)? == body,
-                "the volume does not read compressed files back correctly"
+                "the volume does not read {} compressed files back correctly",
+                algo.name()
             );
             Ok(())
         })();
@@ -724,10 +813,16 @@ mod tests {
             .collect()
     }
 
-    fn roundtrip(dir: &Path, name: &str, body: &[u8], pieces: usize) -> Outcome {
-        let p = dir.join(name);
+    fn roundtrip(
+        dir: &Path,
+        algo: CompressAlgo,
+        name: &str,
+        body: &[u8],
+        pieces: usize,
+    ) -> Outcome {
+        let p = dir.join(format!("{}-{name}", algo.name()));
         let f = File::create(&p).unwrap();
-        let mut enc = Encoder::new();
+        let mut enc = Encoder::new(algo);
         enc.begin(body.len() as u64);
         let step = body.len().div_ceil(pieces.max(1)).max(1);
         let mut plain = false;
@@ -747,96 +842,137 @@ mod tests {
             enc.finish(&f, None, false).unwrap()
         };
         drop(f);
-        assert_eq!(std::fs::read(&p).unwrap(), body, "{name} reads back");
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            body,
+            "{} {name} reads back",
+            algo.name()
+        );
         let compressed = std::fs::metadata(&p).unwrap().st_flags() & libc::UF_COMPRESSED != 0;
-        assert_eq!(compressed, out == Outcome::Compressed, "{name} flag");
+        assert_eq!(
+            compressed,
+            out == Outcome::Compressed,
+            "{} {name} flag",
+            algo.name()
+        );
         out
     }
 
     #[test]
     fn layouts_round_trip() {
-        if let Err(e) = probe(&std::env::temp_dir()) {
-            eprintln!("skipping: temp volume does not support compression: {e:#}");
-            return;
-        }
         let d = tmpdir("rt");
-        // Inline: tiny (<=111B raw -> 0 blocks) and one-chunk >4KiB compressible.
-        assert_eq!(roundtrip(&d, "tiny", b"hi\n", 1), Outcome::Compressed);
-        // 3000B noise is <=4KiB and >128B xattr -> spills to 8 blocks on APFS, so Plain.
-        assert_eq!(roundtrip(&d, "raw3k", &noise(3000, 1), 1), Outcome::Plain);
-        assert_eq!(
-            roundtrip(&d, "text40k", &text(40_000), 3),
-            Outcome::Compressed
-        );
-        // Resource fork, chunk boundaries split across odd-sized pushes.
-        assert_eq!(
-            roundtrip(&d, "text1m", &text(1_000_003), 7),
-            Outcome::Compressed
-        );
-        assert_eq!(
-            roundtrip(&d, "exact", &text(CHUNK * 3), 5),
-            Outcome::Compressed
-        );
-        // Mostly-noise file with a compressible tail: raw chunks + encoded.
-        let mut mixed = noise(200_000, 2);
-        mixed.extend(text(300_000));
-        assert_eq!(roundtrip(&d, "mixed", &mixed, 9), Outcome::Compressed);
-        // Incompressible: kept plain, both via finish() and via give-up.
-        assert_eq!(
-            roundtrip(&d, "noise100k", &noise(100_000, 3), 2),
-            Outcome::Plain
-        );
-        assert_eq!(
-            roundtrip(&d, "noise5m", &noise(5 << 20, 4), 13),
-            Outcome::Plain
-        );
+        for algo in [
+            CompressAlgo::Lzbitmap,
+            CompressAlgo::Lzfse,
+            CompressAlgo::Lz4,
+        ] {
+            if let Err(e) = probe(&std::env::temp_dir(), algo) {
+                eprintln!("skipping {}: {e:#}", algo.name());
+                continue;
+            }
+            // Inline: tiny (<=111B raw -> 0 blocks) and one-chunk >4KiB compressible.
+            assert_eq!(roundtrip(&d, algo, "tiny", b"hi\n", 1), Outcome::Compressed);
+            // 3000B noise is <=4KiB and >128B xattr -> spills to 8 blocks on APFS, so Plain.
+            assert_eq!(
+                roundtrip(&d, algo, "raw3k", &noise(3000, 1), 1),
+                Outcome::Plain
+            );
+            assert_eq!(
+                roundtrip(&d, algo, "text40k", &text(40_000), 3),
+                Outcome::Compressed
+            );
+            // Resource fork, chunk boundaries split across odd-sized pushes.
+            assert_eq!(
+                roundtrip(&d, algo, "text1m", &text(1_000_003), 7),
+                Outcome::Compressed
+            );
+            assert_eq!(
+                roundtrip(&d, algo, "exact", &text(CHUNK * 3), 5),
+                Outcome::Compressed
+            );
+            // Mostly-noise file with a compressible tail: raw chunks + encoded.
+            let mut mixed = noise(200_000, 2);
+            mixed.extend(text(300_000));
+            assert_eq!(roundtrip(&d, algo, "mixed", &mixed, 9), Outcome::Compressed);
+            // Incompressible: kept plain, both via finish() and via give-up.
+            assert_eq!(
+                roundtrip(&d, algo, "noise100k", &noise(100_000, 3), 2),
+                Outcome::Plain
+            );
+            assert_eq!(
+                roundtrip(&d, algo, "noise5m", &noise(5 << 20, 4), 13),
+                Outcome::Plain
+            );
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn arena_prepare_and_store_round_trip() {
-        if let Err(e) = probe(&std::env::temp_dir()) {
-            eprintln!("skipping: temp volume does not support compression: {e:#}");
-            return;
-        }
         let d = tmpdir("arena");
-        let mut enc = Encoder::new();
-        let mut arena = Vec::new();
-        let cases: &[(&str, Vec<u8>, Outcome)] = &[
-            ("tiny", b"hi\n".to_vec(), Outcome::Compressed),
-            // Exactly APFS_EMBED_XATTR - HEADER_LEN - 1 = 111 raw bytes -> 0-block inline.
-            ("raw111", noise(111, 2), Outcome::Compressed),
-            // 112 incompressible bytes -> 129 B xattr spills to 4 KiB extent on APFS -> Plain.
-            ("raw112", noise(112, 3), Outcome::Plain),
-            ("raw3k", noise(3000, 1), Outcome::Plain),
-            // Highly repetitive <= 4 KiB (including 112..191 B) compresses to <= 112 B -> 0-block inline.
-            ("rep160", b"read me\n".repeat(20), Outcome::Compressed),
-            ("rep400", b"read me\n".repeat(50), Outcome::Compressed),
-            ("rep1k", vec![b'A'; 1024], Outcome::Compressed),
-            // 4096 incompressible bytes -> Plain.
-            ("noise4096", noise(4096, 4), Outcome::Plain),
-            // > 4096 compressible -> Compressed (inline up to 3802 B, else rsrc).
-            ("text40k", text(40_000), Outcome::Compressed),
-            ("text1m", text(1_000_003), Outcome::Compressed),
-            // > 4096 incompressible -> Plain (including > GIVE_UP_AFTER).
-            ("noise100k", noise(100_000, 5), Outcome::Plain),
-            ("noise5m", noise(5 << 20, 6), Outcome::Plain),
-        ];
-        for (name, body, expect) in cases {
-            arena.clear();
-            let prep = enc.prepare_into_arena(body, &mut arena).unwrap();
-            let p = d.join(name);
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&p)
-                .unwrap();
-            let out = enc.store_arena(&f, prep, &arena, body, None, true).unwrap();
-            drop(f);
-            assert_eq!(out, *expect, "{name} outcome");
-            assert_eq!(std::fs::read(&p).unwrap(), *body, "{name} reads back");
-            let compressed = std::fs::metadata(&p).unwrap().st_flags() & libc::UF_COMPRESSED != 0;
-            assert_eq!(compressed, out == Outcome::Compressed, "{name} flag");
+        for algo in [
+            CompressAlgo::Lzbitmap,
+            CompressAlgo::Lzfse,
+            CompressAlgo::Lz4,
+        ] {
+            if let Err(e) = probe(&std::env::temp_dir(), algo) {
+                eprintln!("skipping {}: {e:#}", algo.name());
+                continue;
+            }
+            let mut enc = Encoder::new(algo);
+            let mut arena = Vec::new();
+            // LZ4's bv41 block framing pushes 160B/400B/1KiB repetitive inputs slightly over
+            // the 112-byte B-tree-embedded budget, so only LZBITMAP and LZFSE inline them.
+            let rep_expect = if algo == CompressAlgo::Lz4 {
+                Outcome::Plain
+            } else {
+                Outcome::Compressed
+            };
+            let cases: &[(&str, Vec<u8>, Outcome)] = &[
+                ("tiny", b"hi\n".to_vec(), Outcome::Compressed),
+                // Exactly APFS_EMBED_XATTR - HEADER_LEN - 1 = 111 raw bytes -> 0-block inline.
+                ("raw111", noise(111, 2), Outcome::Compressed),
+                // 112 incompressible bytes -> 129 B xattr spills to 4 KiB extent on APFS -> Plain.
+                ("raw112", noise(112, 3), Outcome::Plain),
+                ("raw3k", noise(3000, 1), Outcome::Plain),
+                ("rep160", b"read me\n".repeat(20), rep_expect),
+                ("rep400", b"read me\n".repeat(50), rep_expect),
+                ("rep1k", vec![b'A'; 1024], rep_expect),
+                ("noise4096", noise(4096, 4), Outcome::Plain),
+                // > 4096 compressible -> Compressed (inline up to 3802 B, else rsrc).
+                ("text40k", text(40_000), Outcome::Compressed),
+                ("text1m", text(1_000_003), Outcome::Compressed),
+                // > 4096 incompressible -> Plain (including > GIVE_UP_AFTER).
+                ("noise100k", noise(100_000, 5), Outcome::Plain),
+                ("noise5m", noise(5 << 20, 6), Outcome::Plain),
+            ];
+            for (name, body, expect) in cases {
+                arena.clear();
+                let prep = enc.prepare_into_arena(body, &mut arena).unwrap();
+                let p = d.join(format!("{}-{name}", algo.name()));
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&p)
+                    .unwrap();
+                let out = enc.store_arena(&f, prep, &arena, body, None, true).unwrap();
+                drop(f);
+                assert_eq!(out, *expect, "{} {name} outcome", algo.name());
+                assert_eq!(
+                    std::fs::read(&p).unwrap(),
+                    *body,
+                    "{} {name} reads back",
+                    algo.name()
+                );
+                let compressed =
+                    std::fs::metadata(&p).unwrap().st_flags() & libc::UF_COMPRESSED != 0;
+                assert_eq!(
+                    compressed,
+                    out == Outcome::Compressed,
+                    "{} {name} flag",
+                    algo.name()
+                );
+            }
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

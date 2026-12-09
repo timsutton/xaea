@@ -6,6 +6,7 @@ use super::pool::{BatchTask, SharedPool, StreamTask};
 use super::status::Progress;
 use super::{Opts, Stats};
 use crate::aa::{Piece, Record, Sink};
+use crate::decmpfs::CompressAlgo;
 use crate::prof::{self, C};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
@@ -52,7 +53,7 @@ pub(super) struct DispatchSink {
 impl DispatchSink {
     pub(super) fn new(
         opts: &Opts,
-        compressed: bool,
+        compress_algo: Option<CompressAlgo>,
         dir_default: u32,
         pool: Arc<SharedPool>,
         prog: Arc<Progress>,
@@ -66,7 +67,8 @@ impl DispatchSink {
             pool,
             cur: None,
             st: Stats {
-                compressed,
+                compressed: compress_algo.is_some(),
+                compress_algo,
                 ..Stats::default()
             },
             prog,

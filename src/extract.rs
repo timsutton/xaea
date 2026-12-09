@@ -58,7 +58,7 @@ mod status;
 mod writer;
 
 use crate::aa::Stream;
-use crate::decmpfs;
+use crate::decmpfs::{self, CompressAlgo};
 use crate::envelope::{Checksum, Envelope};
 use crate::kdf::{self, Key};
 use crate::prof::{self, C, K};
@@ -89,6 +89,8 @@ pub struct Stats {
     /// Files were written with transparent compression (`--compress` and a
     /// volume that supports it).
     pub compressed: bool,
+    /// APFS compression algorithm actually used (after probing), if any.
+    pub compress_algo: Option<CompressAlgo>,
 }
 
 /// Upper bound for the default `--readahead` (decoded segments buffered
@@ -166,10 +168,10 @@ pub struct Opts {
     pub checksums: bool,
     /// LZMA implementation for segment decoding.
     pub decoder: XzDecoder,
-    /// Store files with transparent APFS compression (decmpfs, LZBITMAP),
-    /// as Apple's extractor does. Already resolved against the output
-    /// volume by [`resolve_compress`].
-    pub compress: bool,
+    /// Store files with transparent APFS compression (`decmpfs`) using this
+    /// algorithm. Already resolved against the output volume by
+    /// [`resolve_compress`].
+    pub compress: Option<CompressAlgo>,
 }
 
 /// Whether to store files compressed. Either way, a volume that can't hold
@@ -183,28 +185,42 @@ pub enum Compress {
     On,
 }
 
-/// Decide whether this run compresses. One probe up front decides for the
-/// whole run: a volume either stores compressed files or it doesn't
-/// (FAT/exFAT, most network shares, Linux). Creates `out` when it has to
-/// probe it. Called before the writer count is chosen, since compressing
-/// wants more writers.
-pub fn resolve_compress(out: &Path, want: Compress, dry: bool) -> Result<bool> {
+/// Decide whether and how this run compresses. One probe up front decides for
+/// the whole run: a volume either stores compressed files or it doesn't
+/// (FAT/exFAT, most network shares, Linux), and an older macOS kernel may not
+/// support a newer algorithm like `lz4` (in which case we fall back to
+/// `lzbitmap` with a warning). Creates `out` when it has to probe it.
+pub fn resolve_compress(
+    out: &Path,
+    want: Compress,
+    algo: CompressAlgo,
+    dry: bool,
+) -> Result<Option<CompressAlgo>> {
     if want == Compress::Off || dry {
-        return Ok(false);
+        return Ok(None);
     }
     std::fs::create_dir_all(out).with_context(|| format!("mkdir {}", out.display()))?;
-    Ok(match decmpfs::probe(out) {
-        Ok(()) => true,
+    match decmpfs::probe(out, algo) {
+        Ok(()) => Ok(Some(algo)),
         Err(e) => {
+            if algo != CompressAlgo::Lzbitmap && decmpfs::probe(out, CompressAlgo::Lzbitmap).is_ok()
+            {
+                eprintln!(
+                    "warning: {} does not support {} compression ({e:#}); falling back to lzbitmap",
+                    out.display(),
+                    algo.name()
+                );
+                return Ok(Some(CompressAlgo::Lzbitmap));
+            }
             if want == Compress::On {
                 eprintln!(
                     "warning: writing uncompressed files: {} can't hold compressed files ({e:#})",
                     out.display()
                 );
             }
-            false
+            Ok(None)
         }
-    })
+    }
 }
 
 /// Enforce every structural guarantee that does not need a full file pass,
@@ -280,7 +296,8 @@ fn extract_body(
         std::fs::create_dir_all(&opts.out)
             .with_context(|| format!("mkdir {}", opts.out.display()))?;
     }
-    let compress = opts.compress && !opts.dry;
+    let compress_algo = if opts.dry { None } else { opts.compress };
+    let compress = compress_algo.is_some();
     let spc = env.root.segments_per_cluster;
     let segs: Arc<[SegInfo]> = env
         .segments()
@@ -361,7 +378,7 @@ fn extract_body(
         );
         workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
-            let mut writer = Writer::new(root, umask, compress);
+            let mut writer = Writer::new(root, umask, compress_algo);
             let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
                 match pool.take_job(batch_buf) {
@@ -408,7 +425,7 @@ fn extract_body(
         let p = prog.clone();
         prof::timeline(prog.started, move || p.seg_done.load(Relaxed))
     };
-    let mut sink = DispatchSink::new(opts, compress, dir_default, pool.clone(), prog.clone());
+    let mut sink = DispatchSink::new(opts, compress_algo, dir_default, pool.clone(), prog.clone());
     let mut stream = Stream::new(&mut sink);
 
     // Reorder decoded segments into strict payload order and parse.

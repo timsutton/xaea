@@ -2,6 +2,7 @@
 
 use super::{human, open_archive};
 use crate::cli::ExtractArgs;
+use crate::decmpfs::CompressAlgo;
 use crate::envelope::Envelope;
 use crate::exit::{Exit, WithExit, bail_exit};
 use crate::extract;
@@ -38,11 +39,16 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     let cores = std::thread::available_parallelism()?.get();
     // Output I/O (it may create `out` to probe it), so it joins the other
     // output-side failures under code 6.
-    let compress = extract::resolve_compress(out, args.compress_policy(), args.dry_run)
-        .with_exit(Exit::Extraction)?;
+    let compress = extract::resolve_compress(
+        out,
+        args.compress_policy(),
+        args.compress_algo(),
+        args.dry_run,
+    )
+    .with_exit(Exit::Extraction)?;
     let writers = args
         .writers
-        .unwrap_or_else(|| default_writers(cores, compress));
+        .unwrap_or_else(|| default_writers(cores, compress.is_some()));
     let decoders = args
         .jobs
         .unwrap_or_else(|| default_workers(cores, args.dry_run, writers));
@@ -76,12 +82,17 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
                 "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
                 "dirs": st.dirs, "files": st.files, "links": st.links,
                 "bytes": st.bytes, "compressed": st.compressed,
+                "compress_algo": st.compress_algo.map(CompressAlgo::name),
                 "seconds": secs, "mib_per_s": rate,
             })
         );
     } else {
+        let algo_note = match st.compress_algo {
+            Some(algo) => format!(", {}", algo.name()),
+            None => String::new(),
+        };
         println!(
-            "{} {} dirs, {} files, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} workers, {} writers)",
+            "{} {} dirs, {} files, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} workers, {} writers{algo_note})",
             if args.dry_run {
                 "verified"
             } else {

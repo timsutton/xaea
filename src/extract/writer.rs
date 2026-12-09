@@ -3,7 +3,7 @@
 
 use super::pool::{BatchTask, IoGate, SharedPool, StreamTask};
 use crate::aa::Piece;
-use crate::decmpfs::{self, ArenaPrepared};
+use crate::decmpfs::{self, ArenaPrepared, CompressAlgo};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
@@ -83,7 +83,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(root: PathBuf, umask: u32, compress: bool) -> Self {
+    pub(super) fn new(root: PathBuf, umask: u32, compress: Option<CompressAlgo>) -> Self {
         let mut root_bytes = root.as_os_str().as_bytes().to_vec();
         while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
             root_bytes.pop();
@@ -97,7 +97,7 @@ impl Writer {
             c_path: Vec::with_capacity(512),
             batch_arena: Vec::with_capacity(256 << 10),
             prepared: Vec::with_capacity(48),
-            enc: compress.then(decmpfs::Encoder::new),
+            enc: compress.map(decmpfs::Encoder::new),
             refused: 0,
         }
     }
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn fill_c_path_rejects_interior_nul() {
-        let mut w = Writer::new(PathBuf::from("/tmp/xaea-test"), 0o022, false);
+        let mut w = Writer::new(PathBuf::from("/tmp/xaea-test"), 0o022, None);
         let err = w.fill_c_path(Path::new("a/b\0c")).unwrap_err();
         assert!(err.to_string().contains("NUL"), "unexpected error: {err}");
     }
@@ -542,12 +542,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        for compress in [false, true] {
+        for compress in [None, Some(CompressAlgo::Lzbitmap)] {
             let pool = test_pool();
             let (tx, rx) = sync_channel::<Piece>(2);
             tx.send(make_piece(b'a')).unwrap();
             let task = StreamTask {
-                path: Path::new(if compress { "c.bin" } else { "p.bin" }).into(),
+                path: Path::new(if compress.is_some() { "c.bin" } else { "p.bin" }).into(),
                 mode: 0o644,
                 size: 1024,
                 prealloc: 0,

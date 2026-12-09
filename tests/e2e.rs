@@ -189,6 +189,54 @@ fn synthetic_extract_fidelity_compressed() {
     for p in ["T/big.bin", "T/empty.bin"] {
         assert!(!compressed(p), "{p} should stay plain");
     }
+    assert_eq!(stats["compress_algo"], "lzbitmap");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn synthetic_extract_compress_algos() {
+    use std::os::macos::fs::MetadataExt;
+    for algo in ["lzbitmap", "lzfse", "lz4"] {
+        let (dir, out, stats) =
+            extract_fidelity(&format!("algo-{algo}"), &["--compress-algo", algo]);
+        if stats["compressed"] != true {
+            eprintln!("SKIP {algo}: temp volume does not support compression");
+            fs::remove_dir_all(&dir).ok();
+            continue;
+        }
+        // On macOS < 27, lz4 falls back to lzbitmap with a warning; accept either.
+        let used = stats["compress_algo"]
+            .as_str()
+            .expect("compress_algo string");
+        assert!(
+            used == algo || (algo == "lz4" && used == "lzbitmap"),
+            "unexpected compress_algo {used} for --compress-algo {algo}"
+        );
+        let compressed = |p: &str| {
+            fs::symlink_metadata(out.join(p)).unwrap().st_flags() & libc_uf_compressed() != 0
+        };
+        assert!(compressed("T/plain.txt"), "{algo}: T/plain.txt");
+        assert!(
+            compressed("T/readonly-big.txt"),
+            "{algo}: T/readonly-big.txt"
+        );
+        assert!(!compressed("T/big.bin"), "{algo}: T/big.bin");
+        assert!(!compressed("T/empty.bin"), "{algo}: T/empty.bin");
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn compress_algo_conflicts_with_no_compress() {
+    let dir = tmpdir("algo-conflict");
+    let run = xaea()
+        .args(["extract", "--no-compress", "--compress-algo", "lz4"])
+        .arg(fixture("archive.aea"))
+        .arg(dir.join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2));
     fs::remove_dir_all(&dir).ok();
 }
 
