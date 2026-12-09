@@ -209,6 +209,7 @@ fn synthetic_extract_compress_algos() {
         let used = stats["compress_algo"]
             .as_str()
             .expect("compress_algo string");
+        eprintln!("--compress-algo {algo} -> resolved {used}");
         assert!(
             used == algo || (algo == "lz4" && used == "lzbitmap"),
             "unexpected compress_algo {used} for --compress-algo {algo}"
