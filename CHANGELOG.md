@@ -14,6 +14,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+* APFS compressed extraction now matches APFS's 128-byte B-tree inline xattr
+  boundary (storing `≤ 111 B` raw inline with zero blocks, keeping `112–4096 B`
+  files plain unless they compress to `≤ 128 B`, and raising the `> 4 KiB`
+  inline xattr cap to XNU's 3802-byte limit), cutting another ~5%–6% off
+  compressed extraction wall time at identical on-disk block usage.
 * Replaced the fixed decoder/writer thread split with a unified work-stealing
   worker pool, directory-boundary batching, full-batch pre-encoding outside a
   bounded APFS I/O gate, and leaner extraction syscalls/decoding (reusable

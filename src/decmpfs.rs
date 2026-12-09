@@ -14,8 +14,14 @@
 //! its Xcode 27.3 b2 output (see doc/FORMAT-NOTES.md):
 //!
 //! * **type 13** (LZBITMAP, inline): files that fit in one 64 KiB chunk whose
-//!   encoded chunk plus the header is ≤ 3584 bytes. The chunk lives in the
-//!   xattr, so the file takes no data blocks at all;
+//!   encoded chunk plus the 16-byte header is ≤ 3802 bytes (XNU's
+//!   `MAX_DECMPFS_XATTR_SIZE`). For files already ≤ 4 KiB (one APFS block),
+//!   APFS embeds xattrs ≤ 128 bytes inside the B-tree (`st_blocks = 0`) and
+//!   spills ≥ 129 bytes to a full 4 KiB extent (`st_blocks = 8`, identical to
+//!   a plain file). Accordingly, ≤ 111 B files are stored raw inline (`0`
+//!   blocks, no encode call) and 112..=4096 B files are stored inline only
+//!   when they compress to ≤ 128 B total — otherwise left plain to save
+//!   `fsetxattr` + `fchflags` syscalls at identical disk usage;
 //! * **type 14** (LZBITMAP, resource fork): everything else. The fork is a
 //!   table of `n + 1` little-endian u32 offsets followed by the `n` chunks,
 //!   each the encoding of 64 KiB of the file (the last one shorter);
@@ -33,8 +39,12 @@ use std::path::Path;
 
 /// Uncompressed bytes per chunk (the decmpfs chunk size).
 pub const CHUNK: usize = 64 * 1024;
-/// Largest `com.apple.decmpfs` xattr Apple's extractor writes inline.
-const MAX_INLINE_XATTR: usize = 3584;
+/// Largest `com.apple.decmpfs` xattr accepted by XNU (`MAX_DECMPFS_XATTR_SIZE`).
+const MAX_INLINE_XATTR: usize = 3802;
+/// APFS embedded-xattr boundary: `com.apple.decmpfs` ≤ 128 B stays inside the
+/// APFS B-tree (`st_blocks = 0`); ≥ 129 B spills to a full 4 KiB extent
+/// (`st_blocks = 8`), saving zero blocks over a plain ≤ 4 KiB file.
+const APFS_EMBED_XATTR: usize = 128;
 const HEADER_LEN: usize = 16;
 /// Allocation unit used to decide whether compressing saved anything.
 const BLOCK: u64 = 4096;
@@ -396,38 +406,49 @@ impl Encoder {
     ) -> Result<ArenaPrepared> {
         let size = data.len() as u64;
         if size <= BLOCK {
-            const MAX_INLINE_PAYLOAD: usize = MAX_INLINE_XATTR - HEADER_LEN;
-            let max_enc = MAX_INLINE_PAYLOAD.min(data.len());
+            // APFS embeds xattrs <= 128 B in the B-tree (st_blocks = 0);
+            // >= 129 B spills to a 4 KiB extent (identical/worse than a plain
+            // <= 4 KiB file, at ~1.5x the syscall cost).
+            const EMBED_PAYLOAD: usize = APFS_EMBED_XATTR - HEADER_LEN; // 112
+            const EMBED_RAW: usize = EMBED_PAYLOAD - 1; // 111
+            if data.len() <= EMBED_RAW {
+                let off = arena.len();
+                let total = HEADER_LEN + 1 + data.len();
+                arena.reserve(total);
+                arena.extend_from_slice(b"fpmc");
+                arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+                arena.extend_from_slice(&size.to_le_bytes());
+                arena.push(RAW_MARK);
+                arena.extend_from_slice(data);
+                return Ok(ArenaPrepared::Inline { off, len: total });
+            }
+            // Try compressing into the 112-byte B-tree-embedded budget.
+            // Offer 256 bytes of output headroom because libcompression's
+            // LZBITMAP rejects tiny dst_size (<~192 B) even when the encoded
+            // stream fits in <= 112 bytes.
+            const EMBED_TRY_CAP: usize = 256;
+            let try_cap = EMBED_TRY_CAP.min(data.len());
             let off = arena.len();
-            arena.reserve(HEADER_LEN + max_enc.max(data.len().min(MAX_INLINE_PAYLOAD) + 1));
+            arena.reserve(HEADER_LEN + try_cap);
             arena.extend_from_slice(b"fpmc");
             arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
             arena.extend_from_slice(&size.to_le_bytes());
             let spare = arena.spare_capacity_mut();
-            // SAFETY: reserved >= HEADER_LEN + max_enc bytes; spare has >= max_enc bytes.
+            // SAFETY: reserved HEADER_LEN + try_cap bytes; spare has >= try_cap bytes.
             let n = prof::time(C::WCompress, || unsafe {
                 encode_raw(
                     spare.as_mut_ptr().cast::<u8>(),
-                    max_enc,
+                    try_cap,
                     data,
                     &mut self.scratch,
                 )
             });
-            if n > 0 {
-                assert!(n <= max_enc, "LZBITMAP encoder overran output buffer");
+            if n > 0 && n <= EMBED_PAYLOAD {
                 // SAFETY: `encode_raw` initialized `n` bytes right after the header.
                 unsafe { arena.set_len(off + HEADER_LEN + n) };
                 return Ok(ArenaPrepared::Inline {
                     off,
                     len: HEADER_LEN + n,
-                });
-            }
-            if data.len() < MAX_INLINE_PAYLOAD {
-                arena.push(RAW_MARK);
-                arena.extend_from_slice(data);
-                return Ok(ArenaPrepared::Inline {
-                    off,
-                    len: HEADER_LEN + 1 + data.len(),
                 });
             }
             arena.truncate(off);
@@ -542,7 +563,12 @@ impl Encoder {
         let mut header = [0u8; HEADER_LEN];
         header[..4].copy_from_slice(b"fpmc");
         header[8..].copy_from_slice(&self.size.to_le_bytes());
-        if self.nchunks == 1 && HEADER_LEN + (end - table) <= MAX_INLINE_XATTR {
+        let inline_limit = if self.size <= BLOCK {
+            APFS_EMBED_XATTR
+        } else {
+            MAX_INLINE_XATTR
+        };
+        if self.nchunks == 1 && HEADER_LEN + (end - table) <= inline_limit {
             header[4..8].copy_from_slice(&TYPE_INLINE.to_le_bytes());
             let payload = &self.rsrc[table..end];
             let total = HEADER_LEN + payload.len();
@@ -734,12 +760,10 @@ mod tests {
             return;
         }
         let d = tmpdir("rt");
-        // Inline: tiny, small-and-raw, and one-chunk-but-compressible.
+        // Inline: tiny (<=111B raw -> 0 blocks) and one-chunk >4KiB compressible.
         assert_eq!(roundtrip(&d, "tiny", b"hi\n", 1), Outcome::Compressed);
-        assert_eq!(
-            roundtrip(&d, "raw3k", &noise(3000, 1), 1),
-            Outcome::Compressed
-        );
+        // 3000B noise is <=4KiB and >128B xattr -> spills to 8 blocks on APFS, so Plain.
+        assert_eq!(roundtrip(&d, "raw3k", &noise(3000, 1), 1), Outcome::Plain);
         assert_eq!(
             roundtrip(&d, "text40k", &text(40_000), 3),
             Outcome::Compressed
@@ -780,17 +804,17 @@ mod tests {
         let mut arena = Vec::new();
         let cases: &[(&str, Vec<u8>, Outcome)] = &[
             ("tiny", b"hi\n".to_vec(), Outcome::Compressed),
-            ("raw3k", noise(3000, 1), Outcome::Compressed),
-            // Exactly MAX_INLINE_XATTR - HEADER_LEN - 1 = 3567 raw bytes -> inline.
-            ("raw3567", noise(3567, 2), Outcome::Compressed),
-            // 3568 incompressible bytes: raw (1 + 3568) exceeds inline cap, and
-            // <= 4096 so resource fork saves no block -> Plain.
-            ("raw3568", noise(3568, 3), Outcome::Plain),
-            // 4096 compressible bytes -> inline.
-            ("text4096", text(4096), Outcome::Compressed),
+            // Exactly APFS_EMBED_XATTR - HEADER_LEN - 1 = 111 raw bytes -> 0-block inline.
+            ("raw111", noise(111, 2), Outcome::Compressed),
+            // 112 incompressible bytes -> 129 B xattr spills to 4 KiB extent on APFS -> Plain.
+            ("raw112", noise(112, 3), Outcome::Plain),
+            ("raw3k", noise(3000, 1), Outcome::Plain),
+            // Highly repetitive <= 4 KiB compresses to <= 112 B payload -> 0-block inline.
+            ("rep400", b"read me\n".repeat(50), Outcome::Compressed),
+            ("rep1k", vec![b'A'; 1024], Outcome::Compressed),
             // 4096 incompressible bytes -> Plain.
             ("noise4096", noise(4096, 4), Outcome::Plain),
-            // > 4096 compressible -> Compressed.
+            // > 4096 compressible -> Compressed (inline up to 3802 B, else rsrc).
             ("text40k", text(40_000), Outcome::Compressed),
             ("text1m", text(1_000_003), Outcome::Compressed),
             // > 4096 incompressible -> Plain (including > GIVE_UP_AFTER).
