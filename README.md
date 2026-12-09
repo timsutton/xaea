@@ -1,6 +1,6 @@
 # xaea
 
-xaea is a CLI that can extract the Xcode app from an [AEA archive](https://theapplewiki.com/wiki/Apple_Encrypted_Archive) several times faster than the built-in tools on macOS. It's written in Rust and runs on both macOS and Linux.
+xaea is a CLI that can extract the Xcode app from an [AEA archive](https://theapplewiki.com/wiki/Apple_Encrypted_Archive) about 5 times faster than the built-in tools on macOS. It's written in Rust and runs on both macOS and Linux.
 
 Apple will distribute Xcode on [developer.apple.com](https://developer.apple.com/download/all/) exclusively as an AEA archive [after the release of Xcode 27.3](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes#Xcode-AEA).
 
@@ -52,22 +52,25 @@ xaea cat Xcode_27.3_beta_2.aea Xcode-beta.app/Contents/Info.plist | plutil -p -
 
 ## Benchmarks
 
-Xcode 27.3 beta 2 archive (2.03 GiB compressed → 9.71 GiB payload,
-30,082 dirs / 126,205 files / 11,254 links), Macbook Pro M4 Max (16 cores / 128 GB RAM), benchmarks performed 5 times after warmup:
+Xcode 27.3 Release Candidate archive (2.02 GiB compressed → 9.72 GiB payload,
+30,087 dirs / 126,208 files / 11,257 links), mean of 5 runs after warmup:
 
-| tool | mean duration | usage on disk |
-|---|---|---|
-| xaea (defaults: use APFS compression, lzma-turbo decoder) | 9.1 s | 3.86 GiB |
-| xaea `--no-compress` | 5.3 s | 9.99 GiB |
-| Apple's `archiveutil extractXcodeAEA` | 37.5 s | 3.86 GiB |
+| tool / options | MacBook Pro M4 Max (16c / 128 GB) | Mac mini M4 Pro (14c / 64 GB) | usage on disk |
+|---|---:|---:|---:|
+| `xaea` (defaults: APFS `lzbitmap`, full verification) | 6.7 s | 8.4 s | 3.86 GiB |
+| `xaea --compress-algo=lz4 --no-checksums` | 5.4 s | 6.8 s | 4.64 GiB |
+| `xaea --no-compress` | 4.8 s | 6.0 s | 10.00 GiB |
+| Apple's `archiveutil extractXcodeAEA` | 38.1 s | 36.6 s | 3.90 GiB |
 
-**TL;DR**, on this particular M4 Max system, `xaea` gives the same result in roughly 1/4 of the time.
+**TL;DR**: `xaea` produces the same result as `archiveutil` roughly **5–6× faster**.
 
-The `--no-compress` option is by far the fastest extraction method, but at the cost of more disk space usage as it will skip the system's file compression support during extraction.
+* **`--compress-algo=lz4 --no-checksums`** is the fastest option that still uses APFS compression: `lz4` (falls back to `lzbitmap` on older macOS) uses ~20% more disk space than `lzbitmap` (still >50% smaller than uncompressed), and `--no-checksums` skips only the post-decompression SHA-256 pass while still verifying the signature, certificate chain, and HMACs over every compressed byte on disk.
+* **`--no-compress`** skips APFS compression for even faster extraction at ~2.6× the disk usage (adding `--no-checksums` reaches 4.5 s on M4 Max / 5.7 s on M4 Pro).
+* **`--compress-algo=lzfse`** optimizes for minimum disk space (3.59 GiB; 10.0 s on M4 Max / 11.6 s on M4 Pro). See [PERFORMANCE-NOTES.md](doc/PERFORMANCE-NOTES.md) for the full breakdown.
 
 ## More details
 
-On macOS, [Apple's `libcompression` framework](https://developer.apple.com/documentation/compression/compression_lzma) can be used instead of the default [`lzma-turbo`](https://crates.io/crates/lzma-turbo/) by passing `--decoder=libcompression`.
+On macOS, [Apple's `libcompression` framework](https://developer.apple.com/documentation/compression/compression_lzma) can also be used for LZMA decoding instead of the default [`lzma-turbo`](https://crates.io/crates/lzma-turbo/) by passing `--decoder=libcompression` (it is already used for APFS transparent compression when writing extracted files).
 
 AEA is also used by Apple to distribute other material, such as restore images. Extracting these is outside of the scope of the tool for now. See the [ipsw](https://github.com/blacktop/ipsw) tool. The format used for the Xcode image distribution uses AEA for its signing/integrity features, not for encryption.
 

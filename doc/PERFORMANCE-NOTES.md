@@ -7,7 +7,54 @@ re-measure. Read this before "optimizing" anything — several obvious
 ideas are already in the code, and several others were proven useless or
 harmful on APFS.
 
-## Baseline numbers
+## Current benchmarks
+
+Measured 2026-12-09 on `origin/main` at rev `a29c8b8` (post-PRs #141, #142,
+#145, #146) using `hyperfine 2.0.0` (`-N`, 1 warmup + 5 timed runs per variant,
+warm cache, `caffeinate -i`, 1 s settle after each `rm -rf`).
+
+Fixture: `fixtures/Xcode_27.3_Release_Candidate.aea` — 2.02 GiB compressed
+(2,171,974,954 B) → 9.72 GiB file payload / 9.75 GiB AA01 stream
+(10,466,523,582 B, 624 segments / 3 clusters), 167,552 entries
+(30,087 dirs / 126,208 files / 11,257 links).
+
+### MacBook Pro M4 Max (16c: 12P + 4E / 128 GB, APFS)
+
+| variant | wall (mean ± σ) | min | CPU | peak RSS | MiB/s (stream) | on disk (`du`) | vs `archiveutil` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `xaea` *(defaults: `lzbitmap`, full verify)* | **6.70 ± 0.04 s** | 6.67 s | 91.7 s | 2.75 GiB | 1,489 | 3.86 GiB | **5.7×** |
+| `xaea --no-checksums` | 6.54 ± 0.03 s | 6.51 s | 88.7 s | 3.05 GiB | 1,525 | 3.86 GiB | 5.8× |
+| `xaea --compress-algo=lz4` | 5.57 ± 0.07 s | 5.51 s | 74.5 s | 2.69 GiB | 1,792 | 4.64 GiB | 6.8× |
+| `xaea --compress-algo=lz4 --no-checksums` | **5.40 ± 0.04 s** | 5.34 s | 71.4 s | 3.04 GiB | 1,850 | 4.64 GiB | **7.1×** |
+| `xaea --compress-algo=lzfse` | 9.98 ± 0.09 s | 9.83 s | 137.7 s | 2.60 GiB | 1,000 | 3.59 GiB | 3.8× |
+| `xaea --no-compress` | 4.79 ± 0.05 s | 4.74 s | 63.2 s | 2.03 GiB | 2,084 | 10.00 GiB | 8.0× |
+| `xaea --no-compress --no-checksums` | 4.50 ± 0.01 s | 4.49 s | 59.1 s | 2.24 GiB | 2,218 | 10.00 GiB | 8.5× |
+| Apple `archiveutil extractXcodeAEA` | 38.14 ± 0.08 s | 38.07 s | — | — | 262 | 3.90 GiB | 1.0× |
+| `xaea --dry-run` *(decode + parse + verify)* | 3.52 ± 0.06 s | 3.43 s | 53.9 s | 1.15 GiB | 2,836 | — | — |
+| `xaea --dry-run --no-checksums` | 3.37 ± 0.01 s | 3.36 s | 51.2 s | 1.21 GiB | 2,961 | — | — |
+
+### Mac mini M4 Pro (14c: 10P + 4E / 64 GB, APFS)
+
+| variant | wall (mean ± σ) | min | CPU | peak RSS | MiB/s (stream) | on disk (`du`) | vs `archiveutil` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `xaea` *(defaults: `lzbitmap`, full verify)* | **8.44 ± 0.08 s** | 8.36 s | 95.8 s | 3.11 GiB | 1,183 | 3.86 GiB | **4.3×** |
+| `xaea --no-checksums` | 8.22 ± 0.05 s | 8.14 s | 91.9 s | 3.13 GiB | 1,214 | 3.86 GiB | 4.5× |
+| `xaea --compress-algo=lz4` | 6.97 ± 0.04 s | 6.92 s | 77.7 s | 3.24 GiB | 1,431 | 4.64 GiB | 5.3× |
+| `xaea --compress-algo=lz4 --no-checksums` | **6.76 ± 0.05 s** | 6.70 s | 74.1 s | 3.28 GiB | 1,476 | 4.64 GiB | **5.4×** |
+| `xaea --compress-algo=lzfse` | 11.64 ± 0.09 s | 11.48 s | 139.0 s | 3.07 GiB | 858 | 3.59 GiB | 3.1× |
+| `xaea --no-compress` | 5.98 ± 0.03 s | 5.95 s | 66.7 s | 2.05 GiB | 1,669 | 10.00 GiB | 6.1× |
+| `xaea --no-compress --no-checksums` | 5.71 ± 0.03 s | 5.66 s | 62.8 s | 2.26 GiB | 1,747 | 10.00 GiB | 6.4× |
+| Apple `archiveutil extractXcodeAEA` | 36.61 ± 0.10 s | 36.50 s | — | — | 273 | 3.90 GiB | 1.0× |
+| `xaea --dry-run` *(decode + parse + verify)* | 4.03 ± 0.02 s | 4.01 s | 53.9 s | 1.02 GiB | 2,478 | — | — |
+| `xaea --dry-run --no-checksums` | 3.87 ± 0.09 s | 3.79 s | 50.6 s | 1.05 GiB | 2,582 | — | — |
+
+Exact `du -sk` footprints (identical across both machines):
+`lzbitmap` `4,047,008 KiB` (3.86 GiB), `lz4` `4,870,588 KiB` (4.64 GiB, +20.3% vs
+`lzbitmap`, −53.6% vs `--no-compress`), `lzfse` `3,761,452 KiB` (3.59 GiB, −7.1%
+vs `lzbitmap`), `--no-compress` `10,482,328 KiB` (10.00 GiB), and `archiveutil`
+`4,085,556 KiB` (3.90 GiB).
+
+## Baseline numbers (historical, v0.1.0 era)
 
 Fixture: `fixtures/Xcode_27.3_beta_2.aea` — 2.03 GiB compressed →
 9.71 GiB payload (624 segments / 3 clusters), 167,541 entries
@@ -102,10 +149,14 @@ concentrated the work).
 
 | knob | default | measured rationale |
 |---|---|---|
-| decoders `--jobs` | `cores−1` plain / `--dry-run`, `cores/2` when compressing (min 2) | plain writers are I/O-blocked, so `cores−1` wins (A/B 8.42 vs 9.09 s, `39fef48`); compressed writers burn LZBITMAP + APFS CPU, so `cores/2` beats `cores−1` by **−0.66 s (−7.2%, 6/6)** and **−0.85 GiB RSS** on M4 Max (16c) |
-| writers `--writers` | 6 plain, 10 when compressing | >4 writers *hurt* before the syscall offload (contention); after offloading syscalls onto them, 6 won plain (j12w6 = 8.80 s) and 10 won compressed |
-| decoder channel `--readahead` | min(160, RAM/8 ÷ segment size), floor `nd + 4` | was `nd + 4` (19), which stopped decoders running ahead during the writer-bound first half of the archive; 160 gives −9% (M3 Max) / −7% (M4 Max) wall for +1.5–2 GiB peak RSS, so it is capped to 1/8 of physical RAM (64 on 8 GB, 128 on 16 GB, 160 from 32 GB). Not yet measured under real memory pressure. See "Profiling build" below |
-| writer queue | 32 per writer | queue depth 12 cost **~1.5 s** of parser throughput via backpressure; 32 restored in the hardening batch. Worst case pinned memory: writers × 32 × segment size ≈ **3 GiB** — deliberate trade, documented in `extract.rs` |
+| workers `--jobs` | `cores + 2` (floor `writers + 2`), or `cores` (min 2) for `--dry-run` | PR #141 replaced the fixed decoder/writer split with a unified work-stealing pool sharing segment decoding, `decmpfs` pre-encoding, and filesystem writes; `cores + 2` overlaps APFS kernel-lock waits with CPU work without scheduler thrashing |
+| APFS I/O slots `--writers` | `(cores / 3 + 1).clamp(4, 6)` when compressing (4 on 8–10c, 5 on 14c, 6 on 16c+), `6` when `--no-compress` | with compression pre-encoded *outside* the I/O gate (`IoGate`), APFS metadata syscalls peak at 4–6 concurrent threads across Apple Silicon; higher concurrency increases kernel lock contention |
+| decoder channel `--readahead` | min(160, RAM/8 ÷ segment size), floor `jobs + 4` | was `nd + 4` (19), which stopped decoders running ahead during the writer-bound first half of the archive; 160 gives −9% (M3 Max) / −7% (M4 Max) wall for +1.5–2 GiB peak RSS, so it is capped to 1/8 of physical RAM (64 on 8 GB, 128 on 16 GB, 160 from 32 GB). Not yet measured under real memory pressure. See "Profiling build" below |
+| shared work queue | 2,048 items / 256 MiB, directory-boundary batches (≤ 32 items / 256 KiB) | replaces the old per-writer `sync_channel(32)` queues, eliminating writer idle time alongside parser send-blocking and cutting `mkdir -p` fallback races (`1.59 s → 0.29 s`) |
+
+*Historical note (pre-PR #141 split pool):* the paragraph below documents why the
+earlier fixed decoder/writer pool had a machine- and mode-dependent `--jobs`
+optimum; the unified work-stealing pool removed that split.
 
 The `--jobs` optimum is machine- *and mode*-dependent. The cores−1
 rationale above is M3 Max and no-compress-shaped; on the M4 Pro mini
@@ -994,11 +1045,55 @@ cross-machine balance). Since `writers` already selects its default by mode
 `(cores / 2).max(2)` when `compress` is true, and
 `cores.saturating_sub(1).max(2)` for `--no-compress` and `--dry-run`.
 
+## Unified work-stealing pool, APFS 128-byte inline cutoff, `--compress-algo`, and `--no-checksums` (PRs #141, #142, #145, #146)
+
+Four stacked changes on `main` cut default compressed extraction from ~8.3–8.5 s
+to **6.70 s** on M4 Max (and ~9.9 s to **8.44 s** on M4 Pro Mac mini), while
+adding opt-in speed/size tradeoffs down to **5.40 s** compressed (`--compress-algo=lz4 --no-checksums`):
+
+1. **Unified work-stealing pool + batch pre-encoding + syscall diet (PR #141):**
+   Replaced the rigid `decoders + writers` split with a single `cores + 2` pool
+   pulling directory-boundary batches from a shared bounded queue, pre-encoding
+   compressed batches into a reusable arena *outside* a bounded APFS `IoGate`
+   (`(cores / 3 + 1).clamp(4, 6)` slots), combining `UF_COMPRESSED` + mode via
+   `fsetattrlist(2)` with `O_CREAT | O_EXCL`, reusing thread-local
+   `Lzma2Decoder`s, demand-zero `calloc` `SegBuf`s, and using macOS
+   `CommonCrypto` for SHA-256/HMAC. Paired A/B: **−10.0%** on M4 Max (`8.26 → 7.43 s`)
+   and **−7.3%** on M4 Pro (`9.90 → 9.18 s`) in default compressed mode, and
+   **−4.3% to −5.1%** on `--no-compress` and `--dry-run`, with bit-for-bit
+   identical on-disk output.
+2. **APFS 128-byte B-tree inline xattr boundary (PR #142):**
+   On APFS, `com.apple.decmpfs` xattrs `≤ 128 B` embed inline inside the B-tree
+   (`st_blocks = 0`), while `≥ 129 B` spills to a full 4 KiB dstream extent
+   (slightly *larger* than a plain `≤ 4 KiB` file at ~1.5× the syscall cost).
+   Storing `≤ 111 B` files raw `0xFF` inline (`0 blocks`, no encoder call),
+   keeping `112..=4096 B` files plain unless they compress to `≤ 128 B` (skipping
+   ~64k `fsetxattr` + `fchflags` pairs on Xcode), and raising the `> 4 KiB`
+   inline xattr cap to XNU's 3,802-byte limit cut another **~5%–6%** off
+   compressed wall time (`7.43 → 7.02 s` on M4 Max, `9.18 → 8.59 s` on M4 Pro)
+   at identical on-disk `du` usage (`4,047,008 KiB`).
+3. **Selectable APFS compression codec (`--compress-algo`, PR #145):**
+   Added `lz4` (`decmpfs` types 15/16, runtime-probed with fallback to
+   `lzbitmap` if unsupported) and `lzfse` (`decmpfs` types 11/12) alongside the default
+   `lzbitmap` (types 13/14). On `Xcode_27.3_Release_Candidate.aea`, `lz4` cuts
+   another **~17%** off compressed wall time (**6.70 → 5.57 s** on M4 Max,
+   **8.44 → 6.97 s** on M4 Pro) by reducing user CPU by ~17–18 core-seconds at
+   +20.3% disk usage (4.64 vs 3.86 GiB, still −53.6% vs `--no-compress`), while
+   `lzfse` trims 7.1% off disk usage (3.59 GiB) at 9.98 s / 11.64 s.
+4. **Skip post-decode SHA-256 (`--no-checksums`, PR #146):**
+   Skips only the per-segment SHA-256 pass over the 9.75 GiB decompressed stream
+   while preserving ECDSA signature, certificate chain, and inline per-segment
+   HMAC-SHA256 verification over every compressed byte on disk before decoding.
+   Saves ~3–4 core-seconds of CPU and **~0.16–0.29 s** wall across modes
+   (**5.57 → 5.40 s** on M4 Max and **6.97 → 6.76 s** on M4 Pro when combined
+   with `--compress-algo=lz4`, and **4.79 → 4.50 s** / **5.98 → 5.71 s** with
+   `--no-compress`).
+
 ## Re-measuring
 
 ```sh
 cargo build --release
-XAEA_STATS=1 ./target/release/xaea extract fixtures/Xcode_27.3_beta_2.aea -o /tmp/out
+XAEA_STATS=1 ./target/release/xaea extract fixtures/Xcode_27.3_Release_Candidate.aea /tmp/out
 # prints: parse+dispatch time, writer drain time — the two numbers that
 # tell you which side of the pipeline is the bottleneck.
 ./scripts/verify.sh <new-tree> <oracle-tree>   # correctness gate, always
