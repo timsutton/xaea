@@ -16,13 +16,13 @@
 //! record is immediately followed by its `DAT` bytes in the stream; the bytes
 //! are *not* part of the record size.
 
+use crate::xz::SegBuf;
 use anyhow::{Context, Result, bail, ensure};
-use std::sync::Arc;
 
 /// A zero-copy slice of a decoded segment buffer.
 #[derive(Clone)]
 pub struct Piece {
-    pub buf: Arc<[u8]>,
+    pub buf: SegBuf,
     pub start: usize,
     pub end: usize,
 }
@@ -37,10 +37,10 @@ impl Piece {
 }
 
 #[derive(Debug, Clone)]
-pub struct Record {
+pub struct Record<'a> {
     pub typ: u8, // b'D', b'F', b'L'
-    pub path: Vec<u8>,
-    pub link: Option<Vec<u8>>,
+    pub path: &'a [u8],
+    pub link: Option<&'a [u8]>,
     // Parsed but not applied: chown requires root (Apple's own CLI refuses
     // too when run unprivileged); kept for a future `--Owners` option.
     #[expect(dead_code, reason = "parsed for a future --owners option")]
@@ -54,7 +54,7 @@ pub struct Record {
 pub trait Sink {
     /// A record was fully parsed. For files, `record.dat` bytes follow and
     /// will be delivered via [`Sink::blob`] (possibly in several pieces).
-    fn record(&mut self, rec: &Record) -> Result<()>;
+    fn record(&mut self, rec: &Record<'_>) -> Result<()>;
     /// Streaming piece of the current file's data blob (zero-copy view of a
     /// decoded segment buffer).
     fn blob(&mut self, piece: Piece) -> Result<()>;
@@ -62,7 +62,7 @@ pub trait Sink {
 
 /// Blanket: mutable references to sinks are sinks (lets Stream borrow).
 impl<P: Sink + ?Sized> Sink for &mut P {
-    fn record(&mut self, rec: &Record) -> Result<()> {
+    fn record(&mut self, rec: &Record<'_>) -> Result<()> {
         (*self).record(rec)
     }
     fn blob(&mut self, piece: Piece) -> Result<()> {
@@ -91,14 +91,39 @@ impl<P: Sink> Stream<P> {
         }
     }
 
-    pub fn feed(&mut self, chunk: &Arc<[u8]>) -> Result<()> {
+    pub fn feed(&mut self, chunk: &SegBuf) -> Result<()> {
+        let data = &chunk[..];
         let mut p = 0usize;
-        while p < chunk.len() {
+        while p < data.len() {
             match self.state {
                 State::Header => {
+                    if self.buf.is_empty() && data.len() - p >= 6 {
+                        ensure!(
+                            &data[p..p + 4] == b"AA01",
+                            "AA01 stream desync (bad record magic)"
+                        );
+                        let size = u16::from_le_bytes([data[p + 4], data[p + 5]]);
+                        ensure!(size >= 8, "record size {size} too small");
+                        let body_len = size as usize - 6;
+                        p += 6;
+                        if data.len() - p >= body_len {
+                            let rec = parse_record(&data[p..p + body_len])?;
+                            p += body_len;
+                            let dat = rec.dat;
+                            self.sink.record(&rec)?;
+                            self.state = if dat > 0 {
+                                State::Blob(dat)
+                            } else {
+                                State::Header
+                            };
+                        } else {
+                            self.state = State::Body(size);
+                        }
+                        continue;
+                    }
                     let need = 6 - self.buf.len();
-                    let take = need.min(chunk.len() - p);
-                    self.buf.extend_from_slice(&chunk[p..p + take]);
+                    let take = need.min(data.len() - p);
+                    self.buf.extend_from_slice(&data[p..p + take]);
                     p += take;
                     if self.buf.len() == 6 {
                         ensure!(
@@ -112,23 +137,37 @@ impl<P: Sink> Stream<P> {
                     }
                 }
                 State::Body(size) => {
-                    let need = size as usize - 6 - self.buf.len();
-                    let take = need.min(chunk.len() - p);
-                    self.buf.extend_from_slice(&chunk[p..p + take]);
-                    p += take;
-                    if self.buf.len() == size as usize - 6 {
-                        let rec = parse_record(&self.buf)?;
-                        self.buf.clear();
+                    let body_len = size as usize - 6;
+                    if self.buf.is_empty() && data.len() - p >= body_len {
+                        let rec = parse_record(&data[p..p + body_len])?;
+                        p += body_len;
+                        let dat = rec.dat;
                         self.sink.record(&rec)?;
-                        if rec.dat > 0 {
-                            self.state = State::Blob(rec.dat);
+                        self.state = if dat > 0 {
+                            State::Blob(dat)
                         } else {
-                            self.state = State::Header;
-                        }
+                            State::Header
+                        };
+                        continue;
+                    }
+                    let need = body_len - self.buf.len();
+                    let take = need.min(data.len() - p);
+                    self.buf.extend_from_slice(&data[p..p + take]);
+                    p += take;
+                    if self.buf.len() == body_len {
+                        let rec = parse_record(&self.buf)?;
+                        let dat = rec.dat;
+                        self.sink.record(&rec)?;
+                        self.buf.clear();
+                        self.state = if dat > 0 {
+                            State::Blob(dat)
+                        } else {
+                            State::Header
+                        };
                     }
                 }
                 State::Blob(rem) => {
-                    let take = (rem as usize).min(chunk.len() - p);
+                    let take = (rem as usize).min(data.len() - p);
                     self.sink.blob(Piece {
                         buf: chunk.clone(),
                         start: p,
@@ -162,7 +201,7 @@ impl<P: Sink> Stream<P> {
 }
 
 /// Parse a record body (everything after the 6-byte header).
-fn parse_record(body: &[u8]) -> Result<Record> {
+fn parse_record(body: &[u8]) -> Result<Record<'_>> {
     let (mut typ, mut path, mut link) = (None, None, None);
     let (mut uid, mut gid, mut mode, mut dat) = (0u32, 0u32, 0u32, 0u64);
     let mut q = 0usize;
@@ -175,8 +214,8 @@ fn parse_record(body: &[u8]) -> Result<Record> {
         // widths (all observed values fit) do.
         match key {
             b"TYP" => typ = Some(read_int(body, &mut q, fmt)? as u8),
-            b"PAT" => path = Some(read_bytes(body, &mut q, fmt)?.to_vec()),
-            b"LNK" => link = Some(read_bytes(body, &mut q, fmt)?.to_vec()),
+            b"PAT" => path = Some(read_bytes(body, &mut q, fmt)?),
+            b"LNK" => link = Some(read_bytes(body, &mut q, fmt)?),
             b"UID" => uid = read_int(body, &mut q, fmt)? as u32,
             b"GID" => gid = read_int(body, &mut q, fmt)? as u32,
             b"MOD" => mode = read_int(body, &mut q, fmt)? as u32,
@@ -237,13 +276,22 @@ fn read_bytes<'a>(body: &'a [u8], q: &mut usize, fmt: u8) -> Result<&'a [u8]> {
 mod tests {
     use super::*;
 
+    struct OwnedRecord {
+        typ: u8,
+        link: Option<Vec<u8>>,
+        dat: u64,
+    }
     struct Ev {
-        recs: Vec<Record>,
+        recs: Vec<OwnedRecord>,
         blob: Vec<u8>,
     }
     impl Sink for Ev {
-        fn record(&mut self, r: &Record) -> Result<()> {
-            self.recs.push(r.clone());
+        fn record(&mut self, r: &Record<'_>) -> Result<()> {
+            self.recs.push(OwnedRecord {
+                typ: r.typ,
+                link: r.link.map(<[u8]>::to_vec),
+                dat: r.dat,
+            });
             Ok(())
         }
         fn blob(&mut self, p: Piece) -> Result<()> {
@@ -321,7 +369,7 @@ mod tests {
                 blob: vec![],
             });
             for c in s.chunks(chunk) {
-                st.feed(&Arc::from(c.to_vec().into_boxed_slice())).unwrap();
+                st.feed(&SegBuf::from(c.to_vec())).unwrap();
             }
             st.finish().unwrap();
             let Ev { recs, blob: got } = st.into_sink();
@@ -347,7 +395,7 @@ mod tests {
             blob: vec![],
         });
         let e = st
-            .feed(&Arc::from(b"XXXX\x08\x00".to_vec().into_boxed_slice()))
+            .feed(&SegBuf::from(b"XXXX\x08\x00".to_vec()))
             .unwrap_err();
         assert!(e.to_string().contains("desync"), "{e}");
 
@@ -356,8 +404,7 @@ mod tests {
             recs: vec![],
             blob: vec![],
         });
-        st.feed(&Arc::from(dir_rec("a")[..4].to_vec().into_boxed_slice()))
-            .unwrap();
+        st.feed(&SegBuf::from(dir_rec("a")[..4].to_vec())).unwrap();
         assert!(st.finish().is_err());
 
         // Blob promised but never delivered -> finish() errors.
@@ -365,7 +412,7 @@ mod tests {
             recs: vec![],
             blob: vec![],
         });
-        st.feed(&Arc::from(file_rec("f", 300))).unwrap();
+        st.feed(&SegBuf::from(file_rec("f", 300))).unwrap();
         assert!(st.finish().is_err());
     }
 
@@ -378,7 +425,7 @@ mod tests {
             recs: vec![],
             blob: vec![],
         });
-        let e = st.feed(&Arc::from(rec(&body))).unwrap_err();
+        let e = st.feed(&SegBuf::from(rec(&body))).unwrap_err();
         assert!(e.to_string().contains("unknown AA01 tag"), "{e}");
     }
 }

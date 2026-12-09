@@ -157,11 +157,30 @@ The details below were all checked against that tree and by writing files
 by hand and reading them back through the kernel (`src/decmpfs.rs`):
 
 * `com.apple.decmpfs` starts with a 16-byte header: `"fpmc"`, u32 type,
-  u64 uncompressed size (LE).
-* **LZBITMAP** is libcompression's `COMPRESSION_LZBITMAP` (0x702, public
-  since macOS 12). Each encoded chunk is a raw `compression_encode_buffer`
-  stream (`"ZBM\x09"…`). It encodes ~350 MB/s per M3 Max core, about 2×
-  LZFSE (164 MB/s), for a slightly worse ratio (31.7% vs 28.6% on IDEKit).
+  u64 uncompressed size (LE). Apple's open-source XNU header
+  ([`bsd/sys/decmpfs.h`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/decmpfs.h))
+  only defines `CMP_Type1 = 1` and leaves the compressed type numbers in the
+  closed-source `AppleFSCompression` project (`/* additional types defined in
+  AppleFSCompression project */`); the underlying user-space codec constants
+  are documented in Apple's
+  [Compression framework](https://developer.apple.com/documentation/compression/compression_algorithm).
+* **Supported codecs in `xaea` (`--compress-algo`)**: all three share the same
+  odd-inline / even-resource-fork 64 KiB chunk layout:
+  * **LZBITMAP** (types **13 / 14**, `COMPRESSION_LZBITMAP` `0x702`, macOS 12+,
+    default): matches Apple's `archiveutil`. Each encoded chunk is a raw
+    `compression_encode_buffer` stream (`"ZBM\x09"…`). Encodes ~350 MB/s per
+    M3 Max core, about 2× LZFSE (164 MB/s), for a slightly worse ratio (31.7%
+    vs 28.6% on IDEKit).
+  * **LZ4** (types **15 / 16**, `COMPRESSION_LZ4` `0x100`, `bv41`-framed
+    chunks, macOS 27+): ~15–20% faster full extraction at ~20% more disk space
+    than LZBITMAP (still ~54% smaller than `--no-compress`). Because
+    `AppleFSCompression` is closed-source, Apple has not published an official
+    version note for types 15/16; CI and local testing confirm they are
+    rejected on macOS 15 (`macos-15`) and macOS 26.7.2 (`macos-latest`) and
+    decoded natively on macOS 27.2.1+, so `xaea` probes the kernel at runtime
+    and falls back to `lzbitmap` on older macOS.
+  * **LZFSE** (types **11 / 12**, `COMPRESSION_LZFSE` `0x801`, macOS 10.11+):
+    ~7% smaller on disk than LZBITMAP at slower extraction speed.
 * **Type 14 fork** (`com.apple.ResourceFork`): `n + 1` u32 LE offsets
   (from the fork start; the last one is the fork length), then the `n`
   chunks, each encoding 64 KiB of the file (the last one shorter). This is
@@ -181,3 +200,40 @@ by hand and reading them back through the kernel (`src/decmpfs.rs`):
 * **Gotcha:** the kernel checks xattr writes against the *file's mode*, not
   the fd's open mode, so a 0444 file refuses `fsetxattr` with EACCES even on
   a writable fd. Apply the mode after storing.
+
+### Inspecting kernel-supported `decmpfs` types
+
+Every registered `decmpfs` decompressor can be listed on a live macOS system
+without root via IOKit:
+
+```sh
+ioreg -r -c IOResources | grep 'AppleFSCompression\.Type'
+```
+
+In Apple's open-source XNU
+([`bsd/kern/decmpfs.c`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/decmpfs.c)),
+`register_decmpfs_decompressor()` publishes
+`com.apple.AppleFSCompression.Type<N> = Yes` on `IOResources` via
+`IOServicePublishResource` whenever a handler registers. The static kext
+declarations live in `Contents/Info.plist` of
+`/System/Library/Extensions/AppleFSCompressionTypeZlib.kext` (`providesType3`–`12`,
+with types `13`–`16` registered at boot) and
+`/System/Library/Extensions/AppleFSCompressionTypeDataless.kext` (`providesType5`).
+
+Registered handlers on macOS 27.3 (14 types total, none above 16):
+
+| types (inline / resource fork) | format | provider |
+|---|---|---|
+| **1** | uncompressed data inline in xattr (`CMP_Type1`) | XNU (`decmpfs.c`) |
+| **3 / 4** | Zlib (DEFLATE) | `AppleFSCompressionTypeZlib.kext` |
+| **5** | dataless / placeholder files | `AppleFSCompressionTypeDataless.kext` |
+| **7 / 8** | LZVN | `AppleFSCompressionTypeZlib.kext` |
+| **9 / 10** | uncompressed / raw (chunked) | `AppleFSCompressionTypeZlib.kext` |
+| **11 / 12** | LZFSE (`--compress-algo lzfse`) | `AppleFSCompressionTypeZlib.kext` |
+| **13 / 14** | LZBITMAP (`--compress-algo lzbitmap`, default) | `AppleFSCompressionTypeZlib.kext` |
+| **15 / 16** | LZ4 (`--compress-algo lz4`, macOS 27+) | `AppleFSCompressionTypeZlib.kext` |
+
+macOS 15 and macOS 26 stop at type 14; macOS 27 adds types 15/16 (`LZ4`).
+Other `libcompression` codecs — including macOS 27's `COMPRESSION_LZMESH`
+(`0xE05`) and `COMPRESSION_LZRAVEN` (`0xD05`), as well as `COMPRESSION_BROTLI`
+and `COMPRESSION_LZ4_RAW` — do not have kernel `decmpfs` handlers as of macOS 27.3.

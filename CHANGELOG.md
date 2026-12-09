@@ -7,10 +7,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+* `xaea extract --compress-algo <lzbitmap|lz4|lzfse>`: choose the APFS
+  transparent compression algorithm on macOS (`lzbitmap` default, `lz4` for
+  ~15%–20% faster extraction at ~20% higher disk usage on macOS 27+ (with
+  fallback to `lzbitmap` if unsupported), or `lzfse` for ~7% smaller disk usage
+  at slower speed).
 * `extract --no-checksums`: skip per-segment SHA-256 verification over
   decompressed bytes while keeping signature, certificate-chain, and
   header/segment HMAC checks (still authenticating every compressed byte on
   disk before decoding).
+
+### Changed
+
+* APFS compressed extraction now matches APFS's 128-byte B-tree inline xattr
+  boundary (storing `≤ 111 B` raw inline with zero blocks, keeping `112–4096 B`
+  files plain unless they compress to `≤ 128 B`, and raising the `> 4 KiB`
+  inline xattr cap to XNU's 3802-byte limit), cutting another ~5%–6% off
+  compressed extraction wall time at identical on-disk block usage.
+* Replaced the fixed decoder/writer thread split with a unified work-stealing
+  worker pool, directory-boundary batching, full-batch pre-encoding outside a
+  bounded APFS I/O gate, and leaner extraction syscalls/decoding (reusable
+  `Lzma2Decoder`, CommonCrypto SHA-256/HMAC on macOS, `fsetattrlist` +
+  `O_CREAT|O_EXCL` mode handling), cutting compressed extraction wall time by
+  ~7%–10% (~4%–5% on `--no-compress` and `--dry-run`) with identical on-disk
+  output.
 
 ### Fixed
 

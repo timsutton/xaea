@@ -1,5 +1,6 @@
 //! Command-line interface definition.
 
+use crate::decmpfs::CompressAlgo;
 use crate::extract::Compress;
 use crate::xz::XzDecoder;
 use clap::{Args, Parser, Subcommand};
@@ -80,11 +81,12 @@ pub struct ExtractArgs {
     /// skips only the post-decompression hash pass.
     #[arg(long)]
     pub no_checksums: bool,
-    /// Decoder threads (default: cores-1, or cores/2 when compressing, min 2)
+    /// Worker threads in the shared decode/encode/write pool (default:
+    /// cores+2, or cores for --dry-run)
     #[arg(short, long)]
     pub jobs: Option<usize>,
-    /// Writer threads; execute all filesystem syscalls (default: 6, or
-    /// 10 when compressing, the macOS default)
+    /// Max concurrent filesystem writers / APFS I/O slots (default: 4–6
+    /// scaled by cores when compressing, 6 when --no-compress)
     #[arg(short = 'w', long)]
     pub writers: Option<usize>,
     /// Decoded segments (~16 MiB each) buffered ahead of the parser
@@ -111,6 +113,20 @@ pub struct ExtractArgs {
     /// space (default on Linux)
     #[arg(long, overrides_with = "compress")]
     pub no_compress: bool,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "no_compress",
+        hide_possible_values = true,
+        help = "\
+APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)
+
+Possible values:
+- lzbitmap: Default; matches Apple's extractor
+- lz4:      ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
+- lzfse:    ~7% less disk space than lzbitmap at slower extraction speed"
+    )]
+    pub compress_algo: Option<CompressAlgo>,
 }
 
 #[derive(Args)]
@@ -144,17 +160,22 @@ pub struct CompletionsArgs {
 }
 
 impl ExtractArgs {
-    /// The compression policy the `--compress`/`--no-compress` pair asks
-    /// for: explicit flags win, otherwise compress on macOS only.
+    /// The compression policy the `--compress`/`--no-compress`/`--compress-algo`
+    /// flags ask for: explicit flags win, otherwise compress on macOS only.
     pub fn compress_policy(&self) -> Compress {
         if self.no_compress {
             Compress::Off
-        } else if self.compress {
+        } else if self.compress || self.compress_algo.is_some() {
             Compress::On
         } else if cfg!(target_os = "macos") {
             Compress::Auto
         } else {
             Compress::Off
         }
+    }
+
+    /// Requested APFS compression algorithm (defaults to `lzbitmap`).
+    pub fn compress_algo(&self) -> CompressAlgo {
+        self.compress_algo.unwrap_or_default()
     }
 }

@@ -2,6 +2,7 @@
 
 use super::{human, open_archive};
 use crate::cli::ExtractArgs;
+use crate::decmpfs::CompressAlgo;
 use crate::envelope::Envelope;
 use crate::exit::{Exit, WithExit, bail_exit};
 use crate::extract;
@@ -38,19 +39,24 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     let cores = std::thread::available_parallelism()?.get();
     // Output I/O (it may create `out` to probe it), so it joins the other
     // output-side failures under code 6.
-    let compress = extract::resolve_compress(out, args.compress_policy(), args.dry_run)
-        .with_exit(Exit::Extraction)?;
+    let compress = extract::resolve_compress(
+        out,
+        args.compress_policy(),
+        args.compress_algo(),
+        args.dry_run,
+    )
+    .with_exit(Exit::Extraction)?;
+    let writers = args
+        .writers
+        .unwrap_or_else(|| default_writers(cores, compress.is_some()));
     let decoders = args
         .jobs
-        .unwrap_or_else(|| default_decoders(cores, compress));
+        .unwrap_or_else(|| default_workers(cores, args.dry_run, writers));
     let opts = extract::Opts {
         out: out.to_path_buf(),
         dry: args.dry_run,
         decoders,
-        // Compressing makes writers CPU-bound (LZBITMAP runs ~350 MB/s per
-        // core), so they want more threads: on M3 Max, 6 → 13.7 s, 8 → 12.7 s,
-        // 10 → 12.6 s, 14 → 12.4 s for the Xcode 27.3 b2 archive.
-        writers: args.writers.unwrap_or(if compress { 10 } else { 6 }),
+        writers,
         readahead: args.readahead.unwrap_or_else(|| {
             let largest = env.segments().map(|s| s.orig as usize).max().unwrap_or(0);
             extract::default_readahead(extract::physical_ram(), largest, decoders)
@@ -76,12 +82,17 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
                 "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
                 "dirs": st.dirs, "files": st.files, "links": st.links,
                 "bytes": st.bytes, "compressed": st.compressed,
+                "compress_algo": st.compress_algo.map(CompressAlgo::name),
                 "seconds": secs, "mib_per_s": rate,
             })
         );
     } else {
+        let algo_note = match st.compress_algo {
+            Some(algo) => format!(", {}", algo.name()),
+            None => String::new(),
+        };
         println!(
-            "{} {} dirs, {} files, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} decoders, {} writers)",
+            "{} {} dirs, {} files, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} workers, {} writers{algo_note})",
             if args.dry_run {
                 "verified"
             } else {
@@ -98,19 +109,31 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     Ok(())
 }
 
-/// Default decoder thread count.
+/// Default unified worker pool size.
 ///
-/// Plain extraction (`--no-compress`) and `--dry-run` leave writers I/O-blocked
-/// (or idle), so decoders can safely oversubscribe the CPU at `cores - 1`.
-/// Compressed extraction makes the 10 writers CPU-bound on LZBITMAP encoding
-/// and APFS xattr writes, so halving decoders to `cores / 2` avoids starving
-/// writers of P-cores (M4 Max 16c: `j=8` beats `j=15` by −0.66 s / −7.2% wall
-/// and −0.85 GiB peak RSS across 6/6 interleaved rounds).
-fn default_decoders(cores: usize, compress: bool) -> usize {
-    if compress {
-        (cores / 2).max(2)
+/// Real extraction uses `cores + 2` workers (sharing segment decoding,
+/// LZBITMAP pre-encoding, and filesystem writes dynamically) so APFS
+/// kernel-lock waits overlap with CPU work without scheduler thrashing.
+/// `--dry-run` performs pure CPU decode/parse with no I/O, so `cores` matches
+/// hardware concurrency cleanly.
+fn default_workers(cores: usize, dry: bool, writers: usize) -> usize {
+    if dry {
+        cores.max(2)
     } else {
-        cores.saturating_sub(1).max(2)
+        (cores + 2).max(writers + 2)
+    }
+}
+
+/// Default concurrent filesystem writer / APFS I/O gate cap.
+///
+/// With compression pre-encoded outside the I/O gate, APFS metadata syscalls
+/// peak at 4–6 concurrent threads across Apple Silicon (4 on 8–10c, 5 on 14c,
+/// 6 on 16c+); higher concurrency increases kernel lock contention.
+fn default_writers(cores: usize, compress: bool) -> usize {
+    if compress {
+        (cores / 3 + 1).clamp(4, 6)
+    } else {
+        6
     }
 }
 
@@ -119,16 +142,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_decoders_scales_with_mode_and_cores() {
-        assert_eq!(default_decoders(16, false), 15);
-        assert_eq!(default_decoders(16, true), 8);
-        assert_eq!(default_decoders(14, false), 13);
-        assert_eq!(default_decoders(14, true), 7);
-        assert_eq!(default_decoders(8, false), 7);
-        assert_eq!(default_decoders(8, true), 4);
-        assert_eq!(default_decoders(2, false), 2);
-        assert_eq!(default_decoders(2, true), 2);
-        assert_eq!(default_decoders(1, false), 2);
-        assert_eq!(default_decoders(1, true), 2);
+    fn default_concurrency_scales_with_mode_and_cores() {
+        assert_eq!(default_writers(16, true), 6);
+        assert_eq!(default_writers(14, true), 5);
+        assert_eq!(default_writers(10, true), 4);
+        assert_eq!(default_writers(8, true), 4);
+        assert_eq!(default_writers(16, false), 6);
+        assert_eq!(default_workers(16, false, 6), 18);
+        assert_eq!(default_workers(14, false, 5), 16);
+        assert_eq!(default_workers(14, true, 6), 14);
+        assert_eq!(default_workers(1, true, 6), 2);
+        assert_eq!(default_workers(2, false, 6), 8);
     }
 }

@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -64,6 +64,9 @@ jobs:
       # are #[ignore]d and stay skipped here. See README for running them
       # locally with AEA_FIXTURE=… cargo test -- --ignored.
       - run: cargo test --locked
+      - name: Log resolved APFS compression codecs
+        if: runner.os == 'macOS'
+        run: cargo test --locked --test e2e synthetic_extract_compress_algos -- --nocapture
 
   linux-docker:
     name: Linux Docker image
@@ -80,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, macos-15]
     # The fixture URL lives in an Actions secret, which fork PRs (and
     # Dependabot) can't read; skip the job there instead of failing.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
