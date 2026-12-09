@@ -205,7 +205,7 @@ fn synthetic_extract_compress_algos() {
             fs::remove_dir_all(&dir).ok();
             continue;
         }
-        // On macOS < 27, lz4 falls back to lzbitmap with a warning; accept either.
+        // On kernels without decmpfs types 15/16, lz4 falls back to lzbitmap with a warning.
         let used = stats["compress_algo"]
             .as_str()
             .expect("compress_algo string");

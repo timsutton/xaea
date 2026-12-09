@@ -117,7 +117,7 @@ pub struct ExtractArgs {
     /// `lzbitmap` (default, macOS 12+, matches Apple's extractor),
     /// `lz4` (yields ~15-20% faster extraction at the cost of ~20% more
     /// disk space than lzbitmap, still ~54% smaller than --no-compress;
-    /// macOS 27+, falls back to lzbitmap if unsupported), or
+    /// falls back to lzbitmap if unsupported by the host kernel), or
     /// `lzfse` (yields ~7% less disk space than lzbitmap at slower
     /// extraction speed; macOS 10.11+)
     #[arg(long, value_enum, conflicts_with = "no_compress")]

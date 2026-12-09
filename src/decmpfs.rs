@@ -13,9 +13,11 @@
 //! * **`lzbitmap`** (default, types **13 / 14**, macOS 12+): what Apple's
 //!   `archiveutil extractXcodeAEA` writes; balanced speed and ~61% disk
 //!   savings on Xcode;
-//! * **`lz4`** (types **15 / 16**, macOS 27+): ~3.2× faster encoding and
-//!   faster kernel decompression on read, at the cost of ~20% more disk space
-//!   than `lzbitmap` (still ~54% smaller than uncompressed);
+//! * **`lz4`** (types **15 / 16**): ~3.2× faster encoding and faster kernel
+//!   decompression on read, at the cost of ~20% more disk space than
+//!   `lzbitmap` (still ~54% smaller than uncompressed). Undocumented XNU
+//!   decmpfs type pair; probe-gated at runtime with fallback to `lzbitmap`
+//!   if unsupported by the host kernel;
 //! * **`lzfse`** (types **11 / 12**, macOS 10.11+): ~7% smaller on disk than
 //!   `lzbitmap` at ~0.5× encoding speed, and supported on older macOS.
 //!
@@ -71,7 +73,7 @@ pub enum CompressAlgo {
     /// LZBITMAP (decmpfs types 13/14, macOS 12+; matches Apple's extractor)
     #[default]
     Lzbitmap,
-    /// LZ4 (decmpfs types 15/16, macOS 27+; faster extraction at ~20% higher disk usage)
+    /// LZ4 (decmpfs types 15/16; faster extraction at ~20% higher disk usage)
     Lz4,
     /// LZFSE (decmpfs types 11/12, macOS 10.11+; ~7% smaller on disk, slower extraction)
     Lzfse,
@@ -114,7 +116,7 @@ impl CompressAlgo {
     fn min_os_hint(self) -> &'static str {
         match self {
             CompressAlgo::Lzbitmap => "macOS 12 or later",
-            CompressAlgo::Lz4 => "macOS 27 or later",
+            CompressAlgo::Lz4 => "kernel support for decmpfs types 15/16",
             CompressAlgo::Lzfse => "macOS 10.11 or later",
         }
     }
@@ -127,7 +129,7 @@ const GIVE_UP_AFTER: u64 = 2 << 20;
 
 #[cfg(target_os = "macos")]
 mod ffi {
-    /// COMPRESSION_LZ4 (<compression.h>, macOS 10.11+; decmpfs type 15/16 on macOS 27+).
+    /// COMPRESSION_LZ4 (<compression.h>, macOS 10.11+; decmpfs type 15/16).
     pub const LZ4: i32 = 0x100;
     /// COMPRESSION_LZBITMAP (<compression.h>, macOS 12+; decmpfs type 13/14).
     pub const LZBITMAP: i32 = 0x702;
