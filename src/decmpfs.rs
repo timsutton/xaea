@@ -13,11 +13,12 @@
 //! * **`lzbitmap`** (default, types **13 / 14**, macOS 12+): what Apple's
 //!   `archiveutil extractXcodeAEA` writes; balanced speed and ~61% disk
 //!   savings on Xcode;
-//! * **`lz4`** (types **15 / 16**): ~3.2× faster encoding and faster kernel
-//!   decompression on read, at the cost of ~20% more disk space than
-//!   `lzbitmap` (still ~54% smaller than uncompressed). Undocumented XNU
-//!   decmpfs type pair; probe-gated at runtime with fallback to `lzbitmap`
-//!   if unsupported by the host kernel;
+//! * **`lz4`** (types **15 / 16**, macOS 27+): ~3.2× faster encoding and faster
+//!   kernel decompression on read, at the cost of ~20% more disk space than
+//!   `lzbitmap` (still ~54% smaller than uncompressed). Defined in closed-source
+//!   `AppleFSCompression` (rejected on macOS 15 and 26.7.2, decoded natively on
+//!   macOS 27.2.1+); probe-gated at runtime with fallback to `lzbitmap` on older
+//!   kernels;
 //! * **`lzfse`** (types **11 / 12**, macOS 10.11+): ~7% smaller on disk than
 //!   `lzbitmap` at ~0.5× encoding speed, and supported on older macOS.
 //!
@@ -73,7 +74,7 @@ pub enum CompressAlgo {
     /// Default; matches Apple's extractor (macOS 12+)
     #[default]
     Lzbitmap,
-    /// ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); falls back to lzbitmap if unsupported
+    /// ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
     Lz4,
     /// ~7% less disk space than lzbitmap at slower extraction speed (macOS 10.11+)
     Lzfse,

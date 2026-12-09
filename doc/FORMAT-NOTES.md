@@ -157,11 +157,30 @@ The details below were all checked against that tree and by writing files
 by hand and reading them back through the kernel (`src/decmpfs.rs`):
 
 * `com.apple.decmpfs` starts with a 16-byte header: `"fpmc"`, u32 type,
-  u64 uncompressed size (LE).
-* **LZBITMAP** is libcompression's `COMPRESSION_LZBITMAP` (0x702, public
-  since macOS 12). Each encoded chunk is a raw `compression_encode_buffer`
-  stream (`"ZBM\x09"…`). It encodes ~350 MB/s per M3 Max core, about 2×
-  LZFSE (164 MB/s), for a slightly worse ratio (31.7% vs 28.6% on IDEKit).
+  u64 uncompressed size (LE). Apple's open-source XNU header
+  ([`bsd/sys/decmpfs.h`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/decmpfs.h))
+  only defines `CMP_Type1 = 1` and leaves the compressed type numbers in the
+  closed-source `AppleFSCompression` project (`/* additional types defined in
+  AppleFSCompression project */`); the underlying user-space codec constants
+  are documented in Apple's
+  [Compression framework](https://developer.apple.com/documentation/compression/compression_algorithm).
+* **Supported codecs in `xaea` (`--compress-algo`)**: all three share the same
+  odd-inline / even-resource-fork 64 KiB chunk layout:
+  * **LZBITMAP** (types **13 / 14**, `COMPRESSION_LZBITMAP` `0x702`, macOS 12+,
+    default): matches Apple's `archiveutil`. Each encoded chunk is a raw
+    `compression_encode_buffer` stream (`"ZBM\x09"…`). Encodes ~350 MB/s per
+    M3 Max core, about 2× LZFSE (164 MB/s), for a slightly worse ratio (31.7%
+    vs 28.6% on IDEKit).
+  * **LZ4** (types **15 / 16**, `COMPRESSION_LZ4` `0x100`, `bv41`-framed
+    chunks, macOS 27+): ~15–20% faster full extraction at ~20% more disk space
+    than LZBITMAP (still ~54% smaller than `--no-compress`). Because
+    `AppleFSCompression` is closed-source, Apple has not published an official
+    version note for types 15/16; CI and local testing confirm they are
+    rejected on macOS 15 (`macos-15`) and macOS 26.7.2 (`macos-latest`) and
+    decoded natively on macOS 27.2.1+, so `xaea` probes the kernel at runtime
+    and falls back to `lzbitmap` on older macOS.
+  * **LZFSE** (types **11 / 12**, `COMPRESSION_LZFSE` `0x801`, macOS 10.11+):
+    ~7% smaller on disk than LZBITMAP at slower extraction speed.
 * **Type 14 fork** (`com.apple.ResourceFork`): `n + 1` u32 LE offsets
   (from the fork start; the last one is the fork length), then the `n`
   chunks, each encoding 64 KiB of the file (the last one shorter). This is
