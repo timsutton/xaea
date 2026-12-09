@@ -49,7 +49,7 @@ const GIVE_UP_AFTER: u64 = 2 << 20;
 
 #[cfg(target_os = "macos")]
 mod ffi {
-    /// COMPRESSION_LZBITMAP (<compression.h>, macOS 12+).
+    /// COMPRESSION_LZBITMAP (<compression.h>, macOS 12+; decmpfs type 13/14).
     pub const LZBITMAP: i32 = 0x702;
 
     #[link(name = "compression")]
@@ -80,12 +80,7 @@ mod ffi {
 /// # Safety
 /// `dst` must be valid for writes of `dst_len` bytes (need not be initialized).
 #[cfg(target_os = "macos")]
-unsafe fn lzbitmap_encode_raw(
-    dst: *mut u8,
-    dst_len: usize,
-    src: &[u8],
-    scratch: &mut [u8],
-) -> usize {
+unsafe fn encode_raw(dst: *mut u8, dst_len: usize, src: &[u8], scratch: &mut [u8]) -> usize {
     // SAFETY: caller guarantees `dst` is valid for writes of `dst_len` bytes;
     // `src` and `scratch` are valid for their lengths, and `scratch` is sized
     // per `compression_encode_scratch_buffer_size`.
@@ -102,7 +97,7 @@ unsafe fn lzbitmap_encode_raw(
 }
 
 #[cfg(target_os = "macos")]
-fn lzbitmap_decode(dst: &mut [u8], src: &[u8]) -> usize {
+fn decode_buf(dst: &mut [u8], src: &[u8]) -> usize {
     // SAFETY: both pointers are valid for the lengths passed; a null scratch
     // makes libcompression allocate its own.
     unsafe {
@@ -124,11 +119,11 @@ fn scratch_size() -> usize {
 }
 
 #[cfg(not(target_os = "macos"))]
-unsafe fn lzbitmap_encode_raw(_: *mut u8, _: usize, _: &[u8], _: &mut [u8]) -> usize {
+unsafe fn encode_raw(_: *mut u8, _: usize, _: &[u8], _: &mut [u8]) -> usize {
     0
 }
 #[cfg(not(target_os = "macos"))]
-fn lzbitmap_decode(_: &mut [u8], _: &[u8]) -> usize {
+fn decode_buf(_: &mut [u8], _: &[u8]) -> usize {
     0
 }
 #[cfg(not(target_os = "macos"))]
@@ -137,7 +132,8 @@ fn scratch_size() -> usize {
 }
 
 #[cfg(target_os = "macos")]
-fn fsetxattr(f: &File, name: &std::ffi::CStr, val: &[u8]) -> std::io::Result<()> {
+fn fsetxattr(f: &File, name: &std::ffi::CStr, val: &[u8], fresh: bool) -> std::io::Result<()> {
+    let flags = if fresh { libc::XATTR_CREATE } else { 0 };
     // SAFETY: `val` is valid for its length; `name` is NUL-terminated.
     let r = unsafe {
         libc::fsetxattr(
@@ -146,7 +142,7 @@ fn fsetxattr(f: &File, name: &std::ffi::CStr, val: &[u8]) -> std::io::Result<()>
             val.as_ptr().cast(),
             val.len(),
             0,
-            0,
+            flags,
         )
     };
     if r == 0 {
@@ -157,18 +153,59 @@ fn fsetxattr(f: &File, name: &std::ffi::CStr, val: &[u8]) -> std::io::Result<()>
 }
 
 #[cfg(target_os = "macos")]
-fn set_compressed_flag(f: &File) -> std::io::Result<()> {
-    // fchflags *replaces* the flag word: a fresh file has none set, but keep
-    // whatever is there anyway.
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `st` is a valid out-buffer for fstat.
-    if unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+fn set_compressed_flag(f: &File, chmod: Option<u32>) -> std::io::Result<()> {
+    if let Some(mode) = chmod {
+        // Combine UF_COMPRESSED + mode change into ONE fsetattrlist(2) syscall
+        // instead of fstat + fchflags + fchmod (3 syscalls -> 1).
+        const ATTR_BIT_MAP_COUNT: u16 = 5;
+        const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
+        const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
+        #[repr(C)]
+        struct AttrList {
+            bitmapcount: u16,
+            reserved: u16,
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+        #[repr(C)]
+        struct AttrBuf {
+            mode: u32,
+            flags: u32,
+        }
+        let al = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let buf = AttrBuf {
+            mode,
+            flags: libc::UF_COMPRESSED,
+        };
+        // SAFETY: `al` and `buf` match the requested ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS layout.
+        let r = unsafe {
+            libc::fsetattrlist(
+                f.as_raw_fd(),
+                (&raw const al).cast::<core::ffi::c_void>() as *mut core::ffi::c_void,
+                (&raw const buf).cast::<core::ffi::c_void>() as *mut core::ffi::c_void,
+                std::mem::size_of::<AttrBuf>(),
+                0,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: fstat succeeded, so it filled `st`.
-    let st = unsafe { st.assume_init() };
+    // Freshly created file has st_flags == 0; skip redundant fstat(2).
     // SAFETY: plain syscall on an fd we own.
-    if unsafe { libc::fchflags(f.as_raw_fd(), st.st_flags | libc::UF_COMPRESSED) } == 0 {
+    if unsafe { libc::fchflags(f.as_raw_fd(), libc::UF_COMPRESSED) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -176,11 +213,11 @@ fn set_compressed_flag(f: &File) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn fsetxattr(_: &File, _: &std::ffi::CStr, _: &[u8]) -> std::io::Result<()> {
+fn fsetxattr(_: &File, _: &std::ffi::CStr, _: &[u8], _: bool) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 #[cfg(not(target_os = "macos"))]
-fn set_compressed_flag(_: &File) -> std::io::Result<()> {
+fn set_compressed_flag(_: &File, _: Option<u32>) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
@@ -208,9 +245,25 @@ pub enum Outcome {
     Refused,
 }
 
+/// Prepared result stored in a batch-level arena (`Vec<u8>`) so an entire
+/// batch of files can be encoded outside `IoGate` with zero extra allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaPrepared {
+    /// Complete inline `com.apple.decmpfs` xattr at `arena[off..off+len]`.
+    Inline { off: usize, len: usize },
+    /// Complete `com.apple.ResourceFork` payload at `arena[off..off+len]`.
+    Rsrc {
+        off: usize,
+        len: usize,
+        orig_size: u64,
+    },
+    /// Compression didn't pay; write original bytes plainly.
+    Plain,
+}
+
 /// Streaming per-file encoder. One per writer thread, reused across files:
 /// `begin`, any number of `push`es in file order, then `finish` (or
-/// `abandon` part-way). Holds one file's compressed bytes in memory, which
+/// `spill` part-way). Holds one file's compressed bytes in memory, which
 /// for an Xcode tree is at most a few tens of MiB.
 pub struct Encoder {
     scratch: Vec<u8>,
@@ -316,7 +369,7 @@ impl Encoder {
         // `compression_encode_buffer` writes at most `src.len()` bytes and
         // returns the initialized byte count (or 0 on overflow).
         let n = unsafe {
-            lzbitmap_encode_raw(
+            encode_raw(
                 spare.as_mut_ptr().cast::<u8>(),
                 src.len(),
                 src,
@@ -328,62 +381,57 @@ impl Encoder {
             self.rsrc.extend_from_slice(src);
         } else {
             assert!(n <= src.len(), "LZBITMAP encoder overran output buffer");
-            // SAFETY: `lzbitmap_encode_raw` initialized `n` bytes starting at `start`.
+            // SAFETY: `encode_raw` initialized `n` bytes starting at `start`.
             unsafe { self.rsrc.set_len(start + n) };
         }
         self.next_chunk += 1;
     }
 
-    /// Encode and store a complete single-piece file in one shot.
-    ///
-    /// For files ≤ 4 KiB (`BLOCK`), a resource fork can never save a 4 KiB
-    /// allocation unit, so the file is either inline-compressed (type 13) or
-    /// plain: encode directly into a stack `[u8; MAX_INLINE_XATTR]` buffer
-    /// without touching `self.rsrc`. Larger single-piece files go through the
-    /// normal chunked path, but still write `data` directly on give-up instead
-    /// of decoding chunks back in [`spill`].
-    pub fn write_one_shot(&mut self, f: &File, data: &[u8]) -> Result<Outcome> {
+    /// Encode a single-piece file directly into `arena` so an entire batch can
+    /// be prepared outside `IoGate` before opening any destination inodes.
+    pub fn prepare_into_arena(
+        &mut self,
+        data: &[u8],
+        arena: &mut Vec<u8>,
+    ) -> Result<ArenaPrepared> {
         let size = data.len() as u64;
         if size <= BLOCK {
             const MAX_INLINE_PAYLOAD: usize = MAX_INLINE_XATTR - HEADER_LEN;
-            let mut x = [0u8; MAX_INLINE_XATTR];
-            x[..4].copy_from_slice(b"fpmc");
-            x[4..8].copy_from_slice(&TYPE_INLINE.to_le_bytes());
-            x[8..HEADER_LEN].copy_from_slice(&size.to_le_bytes());
             let max_enc = MAX_INLINE_PAYLOAD.min(data.len());
-            // SAFETY: `x[HEADER_LEN..HEADER_LEN + max_enc]` is within `x`.
+            let off = arena.len();
+            arena.reserve(HEADER_LEN + max_enc.max(data.len().min(MAX_INLINE_PAYLOAD) + 1));
+            arena.extend_from_slice(b"fpmc");
+            arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+            arena.extend_from_slice(&size.to_le_bytes());
+            let spare = arena.spare_capacity_mut();
+            // SAFETY: reserved >= HEADER_LEN + max_enc bytes; spare has >= max_enc bytes.
             let n = prof::time(C::WCompress, || unsafe {
-                lzbitmap_encode_raw(
-                    x[HEADER_LEN..].as_mut_ptr(),
+                encode_raw(
+                    spare.as_mut_ptr().cast::<u8>(),
                     max_enc,
                     data,
                     &mut self.scratch,
                 )
             });
-            let total = if n > 0 {
+            if n > 0 {
                 assert!(n <= max_enc, "LZBITMAP encoder overran output buffer");
-                Some(HEADER_LEN + n)
-            } else if data.len() < MAX_INLINE_PAYLOAD {
-                x[HEADER_LEN] = RAW_MARK;
-                x[HEADER_LEN + 1..HEADER_LEN + 1 + data.len()].copy_from_slice(data);
-                Some(HEADER_LEN + 1 + data.len())
-            } else {
-                None
-            };
-            if let Some(total) = total {
-                let stored = prof::time(C::WStore, || {
-                    fsetxattr(f, c"com.apple.decmpfs", &x[..total]).is_ok()
-                        && set_compressed_flag(f).is_ok()
+                // SAFETY: `encode_raw` initialized `n` bytes right after the header.
+                unsafe { arena.set_len(off + HEADER_LEN + n) };
+                return Ok(ArenaPrepared::Inline {
+                    off,
+                    len: HEADER_LEN + n,
                 });
-                if stored {
-                    return Ok(Outcome::Compressed);
-                }
-                undo(f);
-                prof::time(C::WStore, || f.write_all_at(data, 0)).context("pwrite")?;
-                return Ok(Outcome::Refused);
             }
-            prof::time(C::WStore, || f.write_all_at(data, 0)).context("pwrite")?;
-            return Ok(Outcome::Plain);
+            if data.len() < MAX_INLINE_PAYLOAD {
+                arena.push(RAW_MARK);
+                arena.extend_from_slice(data);
+                return Ok(ArenaPrepared::Inline {
+                    off,
+                    len: HEADER_LEN + 1 + data.len(),
+                });
+            }
+            arena.truncate(off);
+            return Ok(ArenaPrepared::Plain);
         }
 
         self.begin(size);
@@ -391,14 +439,98 @@ impl Encoder {
         if !keep {
             self.stage.clear();
             self.rsrc.clear();
-            prof::time(C::WStore, || f.write_all_at(data, 0)).context("pwrite")?;
-            return Ok(Outcome::Plain);
+            return Ok(ArenaPrepared::Plain);
         }
-        prof::time(C::WStore, || self.finish(f))
+        let table = (self.nchunks + 1) * 4;
+        let end = self.rsrc.len();
+        if self.nchunks == 1 && HEADER_LEN + (end - table) <= MAX_INLINE_XATTR {
+            let payload = &self.rsrc[table..end];
+            let off = arena.len();
+            let total = HEADER_LEN + payload.len();
+            arena.reserve(total);
+            arena.extend_from_slice(b"fpmc");
+            arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
+            arena.extend_from_slice(&size.to_le_bytes());
+            arena.extend_from_slice(payload);
+            return Ok(ArenaPrepared::Inline { off, len: total });
+        }
+        let worth = (end as u64).div_ceil(BLOCK) < size.div_ceil(BLOCK);
+        if !worth {
+            self.stage.clear();
+            self.rsrc.clear();
+            return Ok(ArenaPrepared::Plain);
+        }
+        ensure!(
+            end <= u32::MAX as usize,
+            "resource fork too large ({end} bytes)"
+        );
+        self.rsrc[self.nchunks * 4..table].copy_from_slice(&(end as u32).to_le_bytes());
+        let off = arena.len();
+        arena.extend_from_slice(&self.rsrc);
+        Ok(ArenaPrepared::Rsrc {
+            off,
+            len: end,
+            orig_size: size,
+        })
+    }
+
+    /// Store an [`ArenaPrepared`] payload onto `f`. When `chmod` is
+    /// `Some(mode)` and the file is stored compressed, sets both
+    /// `UF_COMPRESSED` and `mode` in one `fsetattrlist(2)` syscall.
+    pub fn store_arena(
+        &self,
+        f: &File,
+        prep: ArenaPrepared,
+        arena: &[u8],
+        raw_data: &[u8],
+        chmod: Option<u32>,
+        fresh: bool,
+    ) -> Result<Outcome> {
+        match prep {
+            ArenaPrepared::Inline { off, len } => {
+                let x = &arena[off..off + len];
+                let stored = prof::time(C::WStore, || {
+                    fsetxattr(f, c"com.apple.decmpfs", x, fresh).is_ok()
+                        && set_compressed_flag(f, chmod).is_ok()
+                });
+                if stored {
+                    return Ok(Outcome::Compressed);
+                }
+                undo(f);
+                prof::time(C::WStore, || f.write_all_at(raw_data, 0)).context("pwrite")?;
+                Ok(Outcome::Refused)
+            }
+            ArenaPrepared::Rsrc {
+                off,
+                len,
+                orig_size,
+            } => {
+                let rsrc = &arena[off..off + len];
+                let mut header = [0u8; HEADER_LEN];
+                header[..4].copy_from_slice(b"fpmc");
+                header[4..8].copy_from_slice(&TYPE_RSRC.to_le_bytes());
+                header[8..].copy_from_slice(&orig_size.to_le_bytes());
+                let stored = prof::time(C::WStore, || {
+                    fsetxattr(f, c"com.apple.ResourceFork", rsrc, fresh).is_ok()
+                        && fsetxattr(f, c"com.apple.decmpfs", &header, fresh).is_ok()
+                        && set_compressed_flag(f, chmod).is_ok()
+                });
+                if stored {
+                    return Ok(Outcome::Compressed);
+                }
+                undo(f);
+                prof::time(C::WStore, || f.write_all_at(raw_data, 0)).context("pwrite")?;
+                Ok(Outcome::Refused)
+            }
+            ArenaPrepared::Plain => {
+                prof::time(C::WStore, || f.write_all_at(raw_data, 0)).context("pwrite")?;
+                Ok(Outcome::Plain)
+            }
+        }
     }
 
     /// Store the file. `f` must be the freshly created (empty) file.
-    pub fn finish(&mut self, f: &File) -> Result<Outcome> {
+    pub fn finish(&mut self, f: &File, chmod: Option<u32>, fresh: bool) -> Result<Outcome> {
         ensure!(
             self.fed == self.size && self.stage.is_empty() && self.next_chunk == self.nchunks,
             "compressed file incomplete: {} of {} bytes",
@@ -417,8 +549,8 @@ impl Encoder {
             let mut x = [0u8; MAX_INLINE_XATTR];
             x[..HEADER_LEN].copy_from_slice(&header);
             x[HEADER_LEN..total].copy_from_slice(payload);
-            if fsetxattr(f, c"com.apple.decmpfs", &x[..total]).is_ok()
-                && set_compressed_flag(f).is_ok()
+            if fsetxattr(f, c"com.apple.decmpfs", &x[..total], fresh).is_ok()
+                && set_compressed_flag(f, chmod).is_ok()
             {
                 return Ok(Outcome::Compressed);
             }
@@ -437,9 +569,9 @@ impl Encoder {
         header[4..8].copy_from_slice(&TYPE_RSRC.to_le_bytes());
         // Fork first, then the header, then the flag: until the flag is set
         // the file reads as empty, never as half-built.
-        if fsetxattr(f, c"com.apple.ResourceFork", &self.rsrc).is_ok()
-            && fsetxattr(f, c"com.apple.decmpfs", &header).is_ok()
-            && set_compressed_flag(f).is_ok()
+        if fsetxattr(f, c"com.apple.ResourceFork", &self.rsrc, fresh).is_ok()
+            && fsetxattr(f, c"com.apple.decmpfs", &header, fresh).is_ok()
+            && set_compressed_flag(f, chmod).is_ok()
         {
             return Ok(Outcome::Compressed);
         }
@@ -465,8 +597,8 @@ impl Encoder {
             let plain: &[u8] = if enc.first() == Some(&RAW_MARK) {
                 &enc[1..]
             } else {
-                let n = lzbitmap_decode(&mut buf[..want], enc);
-                ensure!(n == want, "LZBITMAP round trip failed in chunk {i}");
+                let n = decode_buf(&mut buf[..want], enc);
+                ensure!(n == want, "decmpfs round trip failed in chunk {i}");
                 &buf[..want]
             };
             ensure!(plain.len() == want, "chunk {i} has the wrong length");
@@ -520,7 +652,7 @@ pub fn probe(dir: &Path) -> Result<()> {
                 "LZBITMAP is unavailable (macOS 12 or later is required)"
             );
             ensure!(
-                enc.finish(&f)? == Outcome::Compressed,
+                enc.finish(&f, None, true)? == Outcome::Compressed,
                 "the volume does not accept compressed files"
             );
             drop(f);
@@ -586,7 +718,7 @@ mod tests {
         let out = if plain {
             Outcome::Plain
         } else {
-            enc.finish(&f).unwrap()
+            enc.finish(&f, None, false).unwrap()
         };
         drop(f);
         assert_eq!(std::fs::read(&p).unwrap(), body, "{name} reads back");
@@ -638,13 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn write_one_shot_round_trip() {
+    fn arena_prepare_and_store_round_trip() {
         if let Err(e) = probe(&std::env::temp_dir()) {
             eprintln!("skipping: temp volume does not support compression: {e:#}");
             return;
         }
-        let d = tmpdir("oneshot");
+        let d = tmpdir("arena");
         let mut enc = Encoder::new();
+        let mut arena = Vec::new();
         let cases: &[(&str, Vec<u8>, Outcome)] = &[
             ("tiny", b"hi\n".to_vec(), Outcome::Compressed),
             ("raw3k", noise(3000, 1), Outcome::Compressed),
@@ -665,9 +798,15 @@ mod tests {
             ("noise5m", noise(5 << 20, 6), Outcome::Plain),
         ];
         for (name, body, expect) in cases {
+            arena.clear();
+            let prep = enc.prepare_into_arena(body, &mut arena).unwrap();
             let p = d.join(name);
-            let f = File::create(&p).unwrap();
-            let out = enc.write_one_shot(&f, body).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .unwrap();
+            let out = enc.store_arena(&f, prep, &arena, body, None, true).unwrap();
             drop(f);
             assert_eq!(out, *expect, "{name} outcome");
             assert_eq!(std::fs::read(&p).unwrap(), *body, "{name} reads back");

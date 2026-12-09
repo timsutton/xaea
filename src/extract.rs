@@ -52,6 +52,7 @@
 pub(crate) mod decode;
 mod links;
 pub(crate) mod paths;
+mod pool;
 mod sink;
 mod status;
 mod writer;
@@ -61,19 +62,23 @@ use crate::decmpfs;
 use crate::envelope::{Checksum, Envelope};
 use crate::kdf::{self, Key};
 use crate::prof::{self, C, K};
-use crate::xz::XzDecoder;
+use crate::xz::{SegBuf, XzDecoder};
 use anyhow::{Context, Result, ensure};
 use decode::{SegInfo, decode_segment};
+use links::{LINK_PAR_MIN, link_pass, links_are_independent};
+use pool::{IoGate, Job, PoolConfig, SharedPool};
 use sink::DispatchSink;
 use status::Progress;
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::channel;
 use std::thread;
-use writer::{Load, PaddedAtomicU64, Work, Writer};
+use std::time::Instant;
+use writer::Writer;
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -286,56 +291,115 @@ fn extract_body(
     let prog = Arc::new(Progress::new());
     status::install_signal();
 
-    // Writers: per-writer ordered channels.
-    let (file_default, dir_default) = writer::create_defaults();
-    let nw = opts.writers.max(1);
-    let (wtx, wrx): (Vec<SyncSender<Work>>, Vec<Receiver<Work>>) = (0..nw)
-        .map(|_| sync_channel::<Work>(prof::depth("XAEA_WQ", 32)))
-        .unzip();
-    let load: Option<Load> = (compress || std::env::var_os("XAEA_BALANCE").is_some())
-        .then(|| (0..nw).map(|_| PaddedAtomicU64::new(0)).collect());
-    let writers: Vec<_> = wrx
-        .into_iter()
-        .enumerate()
-        .map(|(i, rx)| {
-            let root = opts.out.clone();
-            let load = load.clone().map(|l| (l, i));
-            let writer = Writer::new(root, file_default, compress, nw, load);
-            thread::spawn(move || writer.run(&rx))
-        })
-        .collect();
+    let (umask, dir_default) = writer::create_defaults();
+    let nworkers = if opts.dry {
+        opts.decoders.max(1)
+    } else {
+        opts.decoders.max(2)
+    };
+    let io_cap = if opts.dry {
+        0
+    } else {
+        opts.writers.max(1).min(nworkers)
+    };
+    let max_writers = if opts.dry {
+        0
+    } else if compress {
+        // Full batch pre-encoding runs outside `IoGate`, so every worker can
+        // pop and compress batches concurrently while `io_gate` bounds APFS
+        // metadata syscalls to `io_cap`.
+        nworkers
+    } else {
+        io_cap
+    };
+    let overflow_writers = if opts.dry {
+        0
+    } else if compress {
+        nworkers
+    } else {
+        max_writers
+    };
+    let io_gate =
+        (!opts.dry && compress && io_cap < nworkers).then(|| Arc::new(IoGate::new(io_cap)));
+    let readahead = opts.readahead.max(1);
+    const BATCH_MAX: usize = 32;
+    const BATCH_BYTES: usize = 256 << 10;
+    const MAX_QUEUED_ITEMS: usize = 2048;
+    const MAX_QUEUED_BYTES: usize = 256 << 20;
+    let low_water = 4.min(readahead);
 
-    // Decoders: pull segment indices, pread + decode, hand results over a
-    // bounded channel (results carry errors so the parser can surface them).
-    let nd = opts.decoders.max(1);
+    let pool = Arc::new(SharedPool::new(
+        PoolConfig {
+            nseg,
+            readahead,
+            low_water,
+            max_writers,
+            overflow_writers,
+            max_queued_items: MAX_QUEUED_ITEMS,
+            max_queued_bytes: MAX_QUEUED_BYTES,
+            batch_max: BATCH_MAX,
+            batch_bytes: BATCH_BYTES,
+        },
+        io_gate.clone(),
+    ));
+
+    // Unbounded decoded-segment result channel (strictly bounded in flight by
+    // `pool`'s `seg_in_flight < readahead` gate before a worker claims a segment,
+    // so workers NEVER block on `dtx.send`).
+    let (dtx, drx) = channel::<Result<(usize, SegBuf)>>();
     let decoder = opts.decoder;
-    let (dtx, drx) = sync_channel::<Result<(usize, Arc<[u8]>)>>(opts.readahead.max(1));
-    let next = Arc::new(AtomicUsize::new(0));
-    let mut decoders = Vec::new();
-    for _ in 0..nd {
-        let (next, fh, segs, ckeys, dtx) = (
-            next.clone(),
+    let mut workers = Vec::with_capacity(nworkers);
+    for _ in 0..nworkers {
+        let (pool, fh, segs, ckeys, dtx, root, io_gate) = (
+            pool.clone(),
             fh.clone(),
             segs.clone(),
             ckeys.cloned(),
             dtx.clone(),
+            opts.out.clone(),
+            io_gate.clone(),
         );
-        decoders.push(thread::spawn(move || {
+        workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
+            let mut writer = Writer::new(root, umask, compress);
+            let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= nseg {
-                    break;
-                }
-                let sg = &segs[i];
-                let r = decode_segment(&fh, sg, i, decoder, ckeys.as_deref(), &mut scratch)
-                    .map(|b| (i, b))
-                    .with_context(|| format!("decode segment {i}"));
-                prof::count(K::Segs, 1);
-                if prof::time(C::DSend, || dtx.send(r)).is_err() {
-                    break; // parser is gone (error path)
+                match pool.take_job(batch_buf) {
+                    Job::Done => break,
+                    Job::Decode(i) => {
+                        let sg = &segs[i];
+                        let r = decode_segment(&fh, sg, i, decoder, ckeys.as_deref(), &mut scratch)
+                            .map(|b| (i, b))
+                            .with_context(|| format!("decode segment {i}"));
+                        prof::count(K::Segs, 1);
+                        pool.finish_decode();
+                        if dtx.send(r).is_err() {
+                            pool.abort();
+                            break;
+                        }
+                        batch_buf = Vec::new();
+                    }
+                    Job::Stream(stask) => {
+                        let res = writer.run_stream(stask, io_gate.as_deref());
+                        pool.finish_write();
+                        if let Err(e) = res {
+                            pool.abort();
+                            return Err(e);
+                        }
+                        batch_buf = Vec::new();
+                    }
+                    Job::Batch(b) => {
+                        let res = writer.run_batch(&b, io_gate.as_deref());
+                        pool.finish_write();
+                        if let Err(e) = res {
+                            pool.abort();
+                            return Err(e);
+                        }
+                        batch_buf = b;
+                    }
                 }
             }
+            Ok(writer.refused)
         }));
     }
     drop(dtx);
@@ -344,43 +408,59 @@ fn extract_body(
         let p = prog.clone();
         prof::timeline(prog.started, move || p.seg_done.load(Relaxed))
     };
-    let mut sink = DispatchSink::new(opts, compress, wtx, load, prog.clone());
+    let mut sink = DispatchSink::new(opts, compress, dir_default, pool.clone(), prog.clone());
     let mut stream = Stream::new(&mut sink);
 
     // Reorder decoded segments into strict payload order and parse.
-    let mut pending: HashMap<usize, Arc<[u8]>> = HashMap::new();
-    let mut expect = 0usize;
-    while expect < nseg {
-        let (i, buf) = prof::time(C::PRecv, || drx.recv()).context("decoder thread died")??;
-        if i == expect {
-            prof::time(C::PFeed, || stream.feed(&buf))?;
-            expect += 1;
-            while let Some(b) = pending.remove(&expect) {
-                prof::time(C::PFeed, || stream.feed(&b))?;
+    let parse_res: Result<()> = (|| {
+        let mut pending: HashMap<usize, SegBuf> = HashMap::new();
+        let mut expect = 0usize;
+        while expect < nseg {
+            let (i, buf) = prof::time(C::PRecv, || drx.recv()).context("decoder thread died")??;
+            if i == expect {
+                prof::time(C::PFeed, || stream.feed(&buf))?;
+                pool.segment_consumed();
                 expect += 1;
+                while let Some(b) = pending.remove(&expect) {
+                    prof::time(C::PFeed, || stream.feed(&b))?;
+                    pool.segment_consumed();
+                    expect += 1;
+                }
+                prog.seg_done.store(expect, Relaxed);
+                status::maybe_print(&prog, nseg);
+            } else {
+                pending.insert(i, buf);
             }
-            prog.seg_done.store(expect, Relaxed);
-            status::maybe_print(&prog, nseg);
-        } else {
-            pending.insert(i, buf);
         }
-    }
-    stream.finish()?;
+        stream.finish()?;
+        Ok(())
+    })();
     drop(stream);
     let parser_done = prog.started.elapsed().as_secs_f64();
-    sink.close_cur()?;
-    // A failed send here means a writer already exited with its own error
-    // (e.g. the link pass refusing a traversal), so hold it until the
-    // writers are joined and report theirs first.
-    let tail = sink.final_pass(dir_default);
-    let st = sink.into_stats(); // closes writer channels; writers flush and exit
+    let parse_res = parse_res.and_then(|()| sink.close_cur());
+    if parse_res.is_err() {
+        pool.abort();
+    } else {
+        pool.close_work();
+    }
+
+    // While all workers drain the remaining stream-phase work, run
+    // link-independence analysis concurrently on this thread!
+    let t_flush = Instant::now();
+    let links = std::mem::take(&mut sink.links);
+    let dir_modes = std::mem::take(&mut sink.dir_modes);
+    let independent = !opts.dry
+        && parse_res.is_ok()
+        && links.len() >= LINK_PAR_MIN
+        && opts.writers > 1
+        && links_are_independent(&links);
 
     let mut first_err: Option<anyhow::Error> = None;
     let mut refused = 0;
-    for h in writers {
+    for h in workers {
         let r = h
             .join()
-            .map_err(|_| anyhow::anyhow!("writer thread panicked"))?;
+            .map_err(|_| anyhow::anyhow!("worker thread panicked"))?;
         match r {
             Ok(n) => refused += n,
             Err(e) => {
@@ -388,9 +468,30 @@ fn extract_body(
             }
         }
     }
-    for h in decoders {
-        let _ = h.join();
+    if !opts.dry {
+        prof::add_since(C::WFlush, t_flush);
     }
+
+    // Final pass: symlinks (after every stream-phase write is closed and joined),
+    // then deferred non-default directory modes.
+    let mut tail_res: Result<()> = Ok(());
+    if !opts.dry && first_err.is_none() && parse_res.is_ok() {
+        tail_res = prof::time(C::WLink, || {
+            link_pass(&opts.out, &links, opts.writers.max(1), independent)
+        })
+        .and_then(|()| {
+            prof::time(C::WDirmode, || {
+                for (path, mode) in dir_modes {
+                    let full = opts.out.join(path);
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode))
+                        .with_context(|| format!("chmod {}", full.display()))?;
+                }
+                Ok(())
+            })
+        });
+    }
+
+    let st = sink.into_stats();
     if std::env::var_os("XAEA_STATS").is_some() {
         let total = prog.started.elapsed().as_secs_f64();
         eprintln!(
@@ -405,10 +506,11 @@ fn extract_body(
             "warning: the volume refused compression for {refused} files; they were written uncompressed"
         );
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => tail.map(|()| st),
+    if let Some(e) = first_err {
+        return Err(e);
     }
+    parse_res?;
+    tail_res.map(|()| st)
 }
 
 #[cfg(test)]

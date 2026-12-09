@@ -12,6 +12,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
   header/segment HMAC checks (still authenticating every compressed byte on
   disk before decoding).
 
+### Changed
+
+* Replaced the fixed decoder/writer thread split with a unified work-stealing
+  worker pool, directory-boundary batching, full-batch pre-encoding outside a
+  bounded APFS I/O gate, and leaner extraction syscalls/decoding (reusable
+  `Lzma2Decoder`, CommonCrypto SHA-256/HMAC on macOS, `fsetattrlist` +
+  `O_CREAT|O_EXCL` mode handling), cutting compressed extraction wall time by
+  ~7%–10% (~4%–5% on `--no-compress` and `--dry-run`) with identical on-disk
+  output.
+
 ### Fixed
 
 * End `SIGINFO` (Ctrl-T) / `SIGUSR1` progress reports with a newline instead of

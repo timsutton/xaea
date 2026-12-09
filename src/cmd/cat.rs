@@ -94,7 +94,7 @@ fn stream_member(
 
     // Bounded send queue, like extract: a few segments in flight keeps
     // memory flat.
-    let (dtx, drx) = sync_channel::<Result<(usize, Arc<[u8]>)>>(decoders + 4);
+    let (dtx, drx) = sync_channel::<Result<(usize, crate::xz::SegBuf)>>(decoders + 4);
     let next = Arc::new(AtomicUsize::new(0));
     let decoder = args.decoder;
     let mut workers = Vec::new();
@@ -132,7 +132,7 @@ fn stream_member(
     let mut dest = Dest::new(want.to_path_buf(), done.clone(), found.clone());
     let mut stream = Stream::new(&mut dest);
 
-    let mut pending: HashMap<usize, Arc<[u8]>> = HashMap::new();
+    let mut pending: HashMap<usize, crate::xz::SegBuf> = HashMap::new();
     let mut expect = 0usize;
     while !done.load(Relaxed) && expect < nseg {
         let item = drx.recv().context("decoder thread died")?;
@@ -209,9 +209,9 @@ impl Dest {
 }
 
 impl Sink for Dest {
-    fn record(&mut self, rec: &Record) -> Result<()> {
+    fn record(&mut self, rec: &Record<'_>) -> Result<()> {
         self.in_target = false;
-        let rel = sanitize(&rec.path)?;
+        let rel = sanitize(rec.path)?;
         if rel != self.want {
             return Ok(()); // not our member; its blob is dropped below
         }
@@ -230,10 +230,7 @@ impl Sink for Dest {
                 self.want.display()
             ),
             b'L' => {
-                let target = rec
-                    .link
-                    .as_deref()
-                    .map(|t| String::from_utf8_lossy(t).into_owned());
+                let target = rec.link.map(|t| String::from_utf8_lossy(t).into_owned());
                 match target {
                     Some(t) => bail!(
                         "member {} is a symlink (-> {}), not a regular file",

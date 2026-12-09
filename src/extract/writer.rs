@@ -1,66 +1,17 @@
 //! Writer threads: they execute every filesystem syscall of the stream
 //! phase, and the final link and directory-mode passes.
 
-use super::links::{Link, link_pass};
-use crate::aa::Piece;
-use crate::decmpfs;
+use super::pool::{BatchTask, IoGate, StreamTask};
+use crate::decmpfs::{self, ArenaPrepared};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender};
 
-/// Messages to a writer thread. All filesystem *syscalls* (mkdir, open,
-/// chmod, symlink, pwrite) happen on writer threads so the
-/// parser stays pure CPU + dispatch; per-writer channels are FIFO, so any
-/// ordering a path needs is guaranteed by routing that path's messages to
-/// one channel (files/links by round-robin sequence, directories by
-/// content-hash of their path).
-pub(super) enum Work {
-    Mkdir {
-        path: Box<Path>,
-    },
-    Open {
-        seq: u64,
-        path: Box<Path>,
-        mode: u32,
-        /// Declared length (decides whether and how to compress).
-        size: u64,
-    },
-    Slice {
-        seq: u64,
-        off: u64,
-        piece: Piece,
-        prealloc: u64,
-        /// True on the final slice of the file so the writer closes it at once
-        /// instead of holding the fd and encoder buffer until the next Open/Flush.
-        last: bool,
-    },
-    /// Coalesced single-piece file (`Open` + `Slice` + close in one message).
-    WriteFile {
-        path: Box<Path>,
-        mode: u32,
-        piece: Piece,
-        prealloc: u64,
-    },
-    /// Drain barrier: acknowledge once everything queued before it has
-    /// been executed (per-writer channels are FIFO).
-    Flush(SyncSender<()>),
-    /// Final pass, in stream order, single writer (see module docs). The
-    /// writer may fan the creations out to scoped helpers when `independent`
-    /// is true; the ordering guarantee that matters is that the pass completes
-    /// before the writer takes the `DirModes` message queued behind it.
-    LinkPass(Vec<Link>, bool),
-    /// Final pass: directory modes, applied after every object exists.
-    DirModes(Vec<(Box<Path>, u32)>),
-}
-
-/// Effective create defaults under the current umask; matching modes skip a
-/// chmod/fchmod syscall (~137k of them across a full Xcode tree otherwise).
+/// Current process umask plus effective directory default.
 pub(super) fn create_defaults() -> (u32, u32) {
     // SAFETY: umask(2) cannot fail. Reading it means setting it, so it is
     // restored at once; nothing else in the process creates files yet.
@@ -74,7 +25,7 @@ pub(super) fn create_defaults() -> (u32, u32) {
         reason = "mode_t is u16 on macOS but already u32 on Linux"
     )]
     let mask = u32::from(mask);
-    (0o666 & !mask, 0o777 & !mask)
+    (mask, 0o777 & !mask)
 }
 
 #[cfg(target_os = "macos")]
@@ -108,213 +59,323 @@ fn preallocate(f: &File, size: u64) -> std::io::Result<()> {
     }
 }
 
-/// Cache-line-padded atomic counter so the parser and writers don't
-/// false-share a single 128-byte Apple Silicon cache line.
-#[repr(align(128))]
-pub(super) struct PaddedAtomicU64(AtomicU64);
-
-impl PaddedAtomicU64 {
-    pub(super) fn new(v: u64) -> Self {
-        Self(AtomicU64::new(v))
-    }
-
-    #[inline]
-    pub(super) fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
-        self.0.load(order)
-    }
-
-    #[inline]
-    pub(super) fn fetch_add(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
-        self.0.fetch_add(val, order)
-    }
-
-    #[inline]
-    pub(super) fn fetch_sub(&self, val: u64, order: std::sync::atomic::Ordering) -> u64 {
-        self.0.fetch_sub(val, order)
-    }
-}
-
-/// Subtracts a message's cost from its writer's [`Load`] when dropped.
-struct Credit<'a>(&'a PaddedAtomicU64, u64);
-
-impl Drop for Credit<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Relaxed);
-    }
-}
-
-/// Queued work per writer, in bytes still to write plus [`OPEN_COST`] per
-/// pending open. Lets the parser hand each new file to the least-loaded
-/// writer instead of round-robin, which matters when writers also compress:
-/// a writer encoding a large file would otherwise sit on a queue full of
-/// small files while the parser blocks on it and the other writers idle.
-pub(super) type Load = Arc<[PaddedAtomicU64]>;
-/// What one open + close costs a writer, in bytes-of-work terms.
-const OPEN_COST: u64 = 32 << 10;
-
-pub(super) fn work_cost(w: &Work) -> u64 {
-    match w {
-        Work::Open { .. } => OPEN_COST,
-        Work::Slice { piece, .. } => piece.len() as u64,
-        Work::WriteFile { piece, .. } => OPEN_COST + piece.len() as u64,
-        _ => 0,
-    }
-}
-
-/// Least-loaded writer, scanning from `start` so ties rotate.
-pub(super) fn least_loaded(load: &[PaddedAtomicU64], start: usize) -> usize {
-    let n = load.len();
-    (0..n)
-        .map(|k| (start + k) % n)
-        .min_by_key(|&w| load[w].load(Relaxed))
-        .unwrap_or(0)
-}
-
-/// The file a writer is filling.
-struct OpenFile {
-    seq: u64,
-    f: File,
-    /// Data goes through the writer's encoder rather than straight to disk.
-    compressing: bool,
-    /// Mode still to apply at close. Compressed files get theirs only after
-    /// the xattrs are stored: the kernel checks xattr writes against the
-    /// file's mode, not the fd, so a 0444 file would refuse them.
-    chmod: Option<u32>,
-    path: PathBuf,
-}
-
-/// One writer thread's state.
+/// Per-worker filesystem writer state (reused across batches on one worker thread).
 pub(super) struct Writer {
     root: PathBuf,
-    /// Mode a new file gets from open(2) under the umask.
-    file_default: u32,
-    /// Scoped helpers the final link pass may fan out to.
-    link_workers: usize,
-    /// Open file being written; closed when the next Open, a Flush, or the
-    /// channel end arrives.
-    cur: Option<OpenFile>,
+    root_bytes: Vec<u8>,
+    /// Process umask (used to check whether `open(mode)` produces `mode` verbatim).
+    umask: u32,
+    /// Reusable full-path buffer (`root/rel`) for error contexts / `create_dir_all`.
+    path_buf: PathBuf,
+    /// Reusable NUL-terminated full-path C string (`root/rel\0`).
+    c_path: Vec<u8>,
+    /// Reusable batch-level arena holding all pre-encoded compressed payloads
+    /// for the current batch (prepared completely outside `IoGate`).
+    batch_arena: Vec<u8>,
+    prepared: Vec<Option<ArenaPrepared>>,
     /// Set when this run stores files compressed.
     enc: Option<decmpfs::Encoder>,
     /// Files the volume refused to store compressed (written plain).
-    refused: u64,
-    /// The shared load table and this writer's slot in it, when the
-    /// parser balances by load.
-    load: Option<(Load, usize)>,
+    pub(super) refused: u64,
 }
 
 impl Writer {
-    pub(super) fn new(
-        root: PathBuf,
-        file_default: u32,
-        compress: bool,
-        link_workers: usize,
-        load: Option<(Load, usize)>,
-    ) -> Self {
+    pub(super) fn new(root: PathBuf, umask: u32, compress: bool) -> Self {
+        let mut root_bytes = root.as_os_str().as_bytes().to_vec();
+        while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+            root_bytes.pop();
+        }
+        let path_buf = PathBuf::with_capacity(root_bytes.len() + 256);
         Writer {
             root,
-            file_default,
-            link_workers,
-            cur: None,
+            root_bytes,
+            umask,
+            path_buf,
+            c_path: Vec::with_capacity(512),
+            batch_arena: Vec::with_capacity(256 << 10),
+            prepared: Vec::with_capacity(48),
             enc: compress.then(decmpfs::Encoder::new),
             refused: 0,
-            load,
         }
     }
 
-    /// Execute work until the channel closes. Returns how many files the
-    /// volume refused to store compressed.
-    pub(super) fn run(mut self, rx: &Receiver<Work>) -> Result<u64> {
-        let load = self.load.take();
-        while let Ok(w) = prof::time(C::WRecv, || rx.recv()) {
-            // Credited back once the message is handled (on error the whole
-            // extraction is failing anyway).
-            let _done = load.as_ref().map(|(l, i)| Credit(&l[*i], work_cost(&w)));
-            self.handle(w)?;
-        }
-        self.close_file()?;
-        Ok(self.refused)
+    fn join_path(&mut self, rel: &Path) {
+        self.path_buf.clear();
+        self.path_buf.push(&self.root);
+        self.path_buf.push(rel);
     }
 
-    fn handle(&mut self, w: Work) -> Result<()> {
-        match w {
-            Work::Mkdir { path } => {
-                let full = self.root.join(path);
-                // One mkdir(2) in the common case. create_dir_all would also
-                // do just that when it succeeds, but it is the fallback for
-                // the rare cases (parent not created yet, or a file writer
-                // already made this dir on demand: EEXIST + stat).
-                prof::time(C::WMkdir, || {
-                    if std::fs::create_dir(&full).is_err() {
-                        std::fs::create_dir_all(&full)
-                            .with_context(|| format!("mkdir {}", full.display()))?;
+    /// Fill `self.c_path` with `root/rel\0` (no heap allocation).
+    fn fill_c_path(&mut self, rel: &Path) {
+        self.c_path.clear();
+        self.c_path.extend_from_slice(&self.root_bytes);
+        let rb = rel.as_os_str().as_bytes();
+        if !rb.is_empty() {
+            if !self.c_path.ends_with(b"/") {
+                self.c_path.push(b'/');
+            }
+            self.c_path.extend_from_slice(rb);
+        }
+        self.c_path.push(0);
+    }
+
+    /// Execute a popped batch of tasks.
+    ///
+    /// Pass 1 (pure CPU, *outside* `io_gate`): pre-encode EVERY compressible
+    /// file in the batch into `self.batch_arena` so all cores run compression
+    /// concurrently with zero APFS lock contention.
+    ///
+    /// Pass 2 (inside `io_gate`): execute all filesystem syscalls back-to-back.
+    pub(super) fn run_batch(
+        &mut self,
+        batch: &[BatchTask],
+        io_gate: Option<&IoGate>,
+    ) -> Result<()> {
+        // Avoid retaining a huge arena after an unusually large single file.
+        self.batch_arena.clear();
+        if self.batch_arena.capacity() > 32 << 20 {
+            self.batch_arena = Vec::with_capacity(256 << 10);
+        }
+        self.prepared.clear();
+        self.prepared.reserve(batch.len());
+
+        // Pass 1: pure-CPU compression OUTSIDE `io_gate`.
+        for task in batch {
+            let prep = match task {
+                BatchTask::WriteFile { piece, .. }
+                    if !piece.bytes().is_empty() && self.enc.is_some() =>
+                {
+                    let e = self.enc.as_mut().unwrap();
+                    Some(e.prepare_into_arena(piece.bytes(), &mut self.batch_arena)?)
+                }
+                _ => None,
+            };
+            self.prepared.push(prep);
+        }
+
+        // Pass 2: APFS syscalls INSIDE `io_gate`.
+        let _permit = io_gate.map(IoGate::acquire);
+        for (i, task) in batch.iter().enumerate() {
+            match task {
+                BatchTask::Mkdir { path } => self.do_mkdir(path)?,
+                BatchTask::EmptyFile { path, mode } => self.do_empty_file(path, *mode)?,
+                BatchTask::WriteFile {
+                    path,
+                    mode,
+                    piece,
+                    prealloc,
+                } => {
+                    let prep = self.prepared[i];
+                    self.store_file(path, *mode, piece.bytes(), *prealloc, prep)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a multi-piece streaming file. In compress mode, encodes all
+    /// chunks from `task.rx` *outside* `io_gate` before opening the inode
+    /// (opening immediately only if the encoder gives up mid-file).
+    pub(super) fn run_stream(&mut self, task: StreamTask, io_gate: Option<&IoGate>) -> Result<()> {
+        let StreamTask {
+            path,
+            mode,
+            size,
+            prealloc,
+            rx,
+        } = task;
+        if let Some(e) = self.enc.as_mut()
+            && size > 0
+        {
+            e.begin(size);
+            let mut plain_fd: Option<File> = None;
+            let mut off = 0u64;
+            let mut pre = prealloc;
+            while let Ok(piece) = rx.recv() {
+                let bytes = piece.bytes();
+                if let Some(ref f) = plain_fd {
+                    Self::pwrite_all(f, bytes, off)?;
+                } else {
+                    let e = self.enc.as_mut().unwrap();
+                    let keep = prof::time(C::WCompress, || e.push(bytes))
+                        .with_context(|| format!("compress {}", path.display()))?;
+                    if !keep {
+                        let _permit = io_gate.map(IoGate::acquire);
+                        let (open_mode, mut chmod) = self.plan_mode(mode, false);
+                        let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+                        if !fresh {
+                            chmod = Some(mode);
+                        }
+                        if let Some(m) = chmod {
+                            prof::time(C::WFchmod, || {
+                                f.set_permissions(std::fs::Permissions::from_mode(m))
+                            })
+                            .with_context(|| format!("fchmod {}", path.display()))?;
+                        }
+                        if pre > 0 {
+                            let _ = preallocate(&f, pre);
+                            pre = 0;
+                        }
+                        let e = self.enc.as_mut().unwrap();
+                        prof::time(C::WStore, || e.spill(&f))
+                            .with_context(|| format!("write {}", path.display()))?;
+                        plain_fd = Some(f);
                     }
-                    Ok(())
-                })
-            }
-            Work::Flush(ack) => {
-                self.close_file()?; // finish the open file before acknowledging
-                let _ = ack.send(());
-                Ok(())
-            }
-            Work::LinkPass(links, independent) => prof::time(C::WLink, || {
-                link_pass(&self.root, &links, self.link_workers, independent)
-            }),
-            Work::DirModes(modes) => prof::time(C::WDirmode, || {
-                for (path, mode) in modes {
-                    let full = self.root.join(path);
-                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode))
-                        .with_context(|| format!("chmod {}", full.display()))?;
                 }
-                Ok(())
-            }),
-            Work::Open {
-                seq,
-                path,
-                mode,
-                size,
-            } => self.open(seq, &path, mode, size),
-            Work::Slice {
-                seq,
-                off,
-                piece,
-                prealloc,
-                last,
-            } => self.slice(seq, off, &piece, prealloc, last),
-            Work::WriteFile {
-                path,
-                mode,
-                piece,
-                prealloc,
-            } => self.write_file(&path, mode, &piece, prealloc),
+                off += bytes.len() as u64;
+            }
+            if let Some(f) = plain_fd {
+                prof::time(C::WClose, || drop(f));
+                return Ok(());
+            }
+            // All chunks encoded! Now acquire APFS permit and create + store + close back-to-back.
+            let _permit = io_gate.map(IoGate::acquire);
+            let (open_mode, mut chmod) = self.plan_mode(mode, true);
+            let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+            if !fresh {
+                chmod = Some(mode);
+            }
+            let e = self.enc.as_mut().unwrap();
+            let outcome = prof::time(C::WStore, || e.finish(&f, chmod, fresh))
+                .with_context(|| format!("store compressed {}", path.display()))?;
+            if outcome != decmpfs::Outcome::Compressed {
+                if outcome == decmpfs::Outcome::Refused {
+                    self.refused += 1;
+                }
+                if let Some(m) = chmod {
+                    prof::time(C::WFchmod, || {
+                        f.set_permissions(std::fs::Permissions::from_mode(m))
+                    })
+                    .with_context(|| format!("fchmod {}", path.display()))?;
+                }
+            }
+            prof::time(C::WClose, || drop(f));
+            return Ok(());
         }
+
+        // Plain mode streaming file.
+        let _permit = io_gate.map(IoGate::acquire);
+        let (open_mode, mut chmod) = self.plan_mode(mode, false);
+        let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+        if !fresh {
+            chmod = Some(mode);
+        }
+        if let Some(m) = chmod {
+            prof::time(C::WFchmod, || {
+                f.set_permissions(std::fs::Permissions::from_mode(m))
+            })
+            .with_context(|| format!("fchmod {}", path.display()))?;
+        }
+        if prealloc > 0 {
+            let _ = preallocate(&f, prealloc);
+        }
+        let mut off = 0u64;
+        while let Ok(piece) = rx.recv() {
+            let bytes = piece.bytes();
+            Self::pwrite_all(&f, bytes, off)?;
+            off += bytes.len() as u64;
+        }
+        prof::time(C::WClose, || drop(f));
+        Ok(())
     }
 
-    fn open_file(&self, full: &Path) -> Result<File> {
-        prof::count(K::Opens, 1);
-        let open = |p: &Path| {
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(p)
-        };
-        // Open first; create the parent only if it is missing. The
-        // parent normally exists already (its Mkdir precedes this
-        // record in the stream), but it may be owned by a sibling
-        // writer that hasn't run it yet. An unconditional
-        // create_dir_all here cost two syscalls per file — mkdir
-        // (EEXIST) + stat — about 250k across an Xcode tree.
-        match prof::time(C::WOpen, || open(full)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(p) = full.parent() {
-                    prof::time(C::WMkp, || std::fs::create_dir_all(p))
-                        .with_context(|| format!("mkdir -p {}", p.display()))?;
-                }
-                prof::time(C::WOpen, || open(full))
+    fn do_mkdir(&mut self, rel: &Path) -> Result<()> {
+        self.fill_c_path(rel);
+        prof::time(C::WMkdir, || {
+            // Fast path: raw libc::mkdir avoids std's CString heap alloc.
+            // SAFETY: `self.c_path` is NUL-terminated.
+            let r = unsafe { libc::mkdir(self.c_path.as_ptr().cast(), 0o777) };
+            if r == 0 {
+                return Ok(());
             }
-            r => r,
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(());
+            }
+            self.join_path(rel);
+            std::fs::create_dir_all(&self.path_buf)
+                .with_context(|| format!("mkdir {}", self.path_buf.display()))
+        })
+    }
+
+    fn do_empty_file(&mut self, rel: &Path, mode: u32) -> Result<()> {
+        let (open_mode, mut chmod) = self.plan_mode(mode, false);
+        let (f, fresh) = self.open_file_rel(rel, open_mode)?;
+        if !fresh {
+            chmod = Some(mode);
         }
-        .with_context(|| format!("create {}", full.display()))
+        if let Some(m) = chmod {
+            prof::time(C::WFchmod, || {
+                f.set_permissions(std::fs::Permissions::from_mode(m))
+            })
+            .with_context(|| format!("fchmod {}", rel.display()))?;
+        }
+        prof::time(C::WClose, || drop(f));
+        Ok(())
+    }
+
+    /// Create `rel` with `open_mode` using `O_CREAT | O_EXCL` first (returning
+    /// `fresh = true` on new inode, `false` on `O_TRUNC` fallback), using the
+    /// reusable NUL-terminated `self.c_path` buffer (zero heap allocations).
+    fn open_file_rel(&mut self, rel: &Path, open_mode: u32) -> Result<(File, bool)> {
+        prof::count(K::Opens, 1);
+        self.fill_c_path(rel);
+        let open_c = |c_path: &[u8], flags: libc::c_int| -> Option<File> {
+            let fd = prof::time(C::WOpen, || {
+                // SAFETY: `c_path` is NUL-terminated and valid for the duration of open(2).
+                unsafe { libc::open(c_path.as_ptr().cast(), flags, open_mode) }
+            });
+            // SAFETY: `fd >= 0` is a freshly opened, owned file descriptor.
+            (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+        };
+        let excl_flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+        let trunc_flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
+        if let Some(f) = open_c(&self.c_path, excl_flags) {
+            return Ok((f, true));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            self.join_path(rel);
+            if let Some(p) = self.path_buf.parent() {
+                prof::time(C::WMkp, || std::fs::create_dir_all(p))
+                    .with_context(|| format!("mkdir -p {}", p.display()))?;
+            }
+            if let Some(f) = open_c(&self.c_path, excl_flags) {
+                return Ok((f, true));
+            }
+            let e2 = std::io::Error::last_os_error();
+            if e2.kind() == std::io::ErrorKind::AlreadyExists {
+                if let Some(f) = open_c(&self.c_path, trunc_flags) {
+                    return Ok((f, false));
+                }
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("create {}", self.path_buf.display()));
+            }
+            return Err(e2).with_context(|| format!("create {}", self.path_buf.display()));
+        }
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            if let Some(f) = open_c(&self.c_path, trunc_flags) {
+                return Ok((f, false));
+            }
+            self.join_path(rel);
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("create {}", self.path_buf.display()));
+        }
+        self.join_path(rel);
+        Err(e).with_context(|| format!("create {}", self.path_buf.display()))
+    }
+
+    /// Decide `(open_mode, deferred_chmod)` for `mode` given `compressing`.
+    /// When `open(open_mode)` on a fresh inode already yields `mode` (and,
+    /// when compressing, keeps owner-write so `fsetxattr` succeeds), no
+    /// follow-up `fchmod` / `ATTR_CMN_ACCESSMASK` is needed!
+    #[inline]
+    fn plan_mode(&self, mode: u32, compressing: bool) -> (u32, Option<u32>) {
+        if (mode & !self.umask) == mode && (!compressing || (mode & 0o200) != 0) {
+            (mode, None)
+        } else {
+            (0o666, Some(mode))
+        }
     }
 
     fn pwrite_all(f: &File, mut b: &[u8], mut off: u64) -> Result<()> {
@@ -329,65 +390,45 @@ impl Writer {
         Ok(())
     }
 
-    fn open(&mut self, seq: u64, path: &Path, mode: u32, size: u64) -> Result<()> {
-        self.close_file()?;
-        let full = self.root.join(path);
-        let f = self.open_file(&full)?;
-        // Empty files stay plain, as Apple's extractor leaves them.
-        let compressing = size > 0 && self.enc.is_some();
-        // Skip fchmod when open(2) already produced the mode via the
-        // umask default — see create_defaults() for the rationale.
-        let chmod = (mode != self.file_default).then_some(mode);
-        if !compressing && let Some(mode) = chmod {
-            prof::time(C::WFchmod, || {
-                f.set_permissions(std::fs::Permissions::from_mode(mode))
-            })
-            .with_context(|| format!("fchmod {}", full.display()))?;
+    fn store_file(
+        &mut self,
+        rel: &Path,
+        mode: u32,
+        bytes: &[u8],
+        prealloc: u64,
+        prepared: Option<ArenaPrepared>,
+    ) -> Result<()> {
+        let will_compress = matches!(
+            prepared,
+            Some(ArenaPrepared::Inline { .. } | ArenaPrepared::Rsrc { .. })
+        );
+        let (open_mode, mut chmod) = self.plan_mode(mode, will_compress);
+        let (f, fresh) = self.open_file_rel(rel, open_mode)?;
+        if !fresh {
+            chmod = Some(mode);
         }
-        if size == 0 {
-            prof::time(C::WClose, || drop(f));
-            return Ok(());
-        }
-        if compressing && let Some(e) = self.enc.as_mut() {
-            e.begin(size);
-        }
-        self.cur = Some(OpenFile {
-            seq,
-            f,
-            compressing,
-            chmod: chmod.filter(|_| compressing),
-            path: full,
-        });
-        Ok(())
-    }
-
-    fn write_file(&mut self, path: &Path, mode: u32, piece: &Piece, prealloc: u64) -> Result<()> {
-        self.close_file()?;
-        let full = self.root.join(path);
-        let f = self.open_file(&full)?;
-        let bytes = piece.bytes();
-        let chmod = (mode != self.file_default).then_some(mode);
-        if !bytes.is_empty()
-            && let Some(e) = self.enc.as_mut()
+        if let Some(prep) = prepared
+            && prep != ArenaPrepared::Plain
         {
+            let e = self.enc.as_ref().expect("encoder present");
             let outcome = e
-                .write_one_shot(&f, bytes)
-                .with_context(|| format!("store compressed {}", full.display()))?;
+                .store_arena(&f, prep, &self.batch_arena, bytes, chmod, fresh)
+                .with_context(|| format!("store compressed {}", rel.display()))?;
             if outcome == decmpfs::Outcome::Refused {
                 self.refused += 1;
-            }
-            if let Some(mode) = chmod {
-                prof::time(C::WFchmod, || {
-                    f.set_permissions(std::fs::Permissions::from_mode(mode))
-                })
-                .with_context(|| format!("fchmod {}", full.display()))?;
+                if let Some(m) = chmod {
+                    prof::time(C::WFchmod, || {
+                        f.set_permissions(std::fs::Permissions::from_mode(m))
+                    })
+                    .with_context(|| format!("fchmod {}", rel.display()))?;
+                }
             }
         } else {
-            if let Some(mode) = chmod {
+            if let Some(m) = chmod {
                 prof::time(C::WFchmod, || {
-                    f.set_permissions(std::fs::Permissions::from_mode(mode))
+                    f.set_permissions(std::fs::Permissions::from_mode(m))
                 })
-                .with_context(|| format!("fchmod {}", full.display()))?;
+                .with_context(|| format!("fchmod {}", rel.display()))?;
             }
             if prealloc > 0 {
                 // Allocation failure isn't fatal — writes still work.
@@ -396,75 +437,6 @@ impl Writer {
             Self::pwrite_all(&f, bytes, 0)?;
         }
         prof::time(C::WClose, || drop(f));
-        Ok(())
-    }
-
-    fn slice(
-        &mut self,
-        seq: u64,
-        off: u64,
-        piece: &Piece,
-        prealloc: u64,
-        last: bool,
-    ) -> Result<()> {
-        let o = self.cur.as_mut().context("slice for file not opened")?;
-        ensure!(
-            o.seq == seq,
-            "slice seq {seq} but writer is on file {}",
-            o.seq
-        );
-        let f = &o.f;
-        if o.compressing {
-            let e = self
-                .enc
-                .as_mut()
-                .context("compressing without an encoder")?;
-            let keep = prof::time(C::WCompress, || e.push(piece.bytes()))
-                .with_context(|| format!("compress {}", o.path.display()))?;
-            if !keep {
-                // Not worth it: write what was encoded so far back
-                // out plainly and send the rest straight to disk.
-                prof::time(C::WStore, || e.spill(f))
-                    .with_context(|| format!("write {}", o.path.display()))?;
-                o.compressing = false;
-            }
-        } else {
-            if prealloc > 0 {
-                // Allocation failure isn't fatal — writes still work.
-                let _ = preallocate(f, prealloc);
-            }
-            Self::pwrite_all(f, piece.bytes(), off)?;
-        }
-        if last {
-            self.close_file()?;
-        }
-        Ok(())
-    }
-
-    /// Close the current file, storing it compressed first if that is how
-    /// it was being written.
-    fn close_file(&mut self) -> Result<()> {
-        let Some(o) = self.cur.take() else {
-            return Ok(());
-        };
-        if o.compressing {
-            let e = self
-                .enc
-                .as_mut()
-                .context("compressing without an encoder")?;
-            let outcome = prof::time(C::WStore, || e.finish(&o.f))
-                .with_context(|| format!("store compressed {}", o.path.display()))?;
-            if outcome == decmpfs::Outcome::Refused {
-                self.refused += 1;
-            }
-        }
-        if let Some(mode) = o.chmod {
-            prof::time(C::WFchmod, || {
-                o.f.set_permissions(std::fs::Permissions::from_mode(mode))
-            })
-            .with_context(|| format!("fchmod {}", o.path.display()))?;
-        }
-        prof::time(C::WClose, || drop(o));
         Ok(())
     }
 }

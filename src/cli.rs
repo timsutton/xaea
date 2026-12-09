@@ -80,11 +80,12 @@ pub struct ExtractArgs {
     /// skips only the post-decompression hash pass.
     #[arg(long)]
     pub no_checksums: bool,
-    /// Decoder threads (default: cores-1, or cores/2 when compressing, min 2)
+    /// Worker threads in the shared decode/encode/write pool (default:
+    /// cores+2, or cores for --dry-run)
     #[arg(short, long)]
     pub jobs: Option<usize>,
-    /// Writer threads; execute all filesystem syscalls (default: 6, or
-    /// 10 when compressing, the macOS default)
+    /// Max concurrent filesystem writers / APFS I/O slots (default: 4–6
+    /// scaled by cores when compressing, 6 when --no-compress)
     #[arg(short = 'w', long)]
     pub writers: Option<usize>,
     /// Decoded segments (~16 MiB each) buffered ahead of the parser
