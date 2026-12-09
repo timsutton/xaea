@@ -76,7 +76,13 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 \
             --output "$AEA_FIXTURE" "$AEA_FIXTURE_URL"
       - name: Check fixture hash
-        run: echo "$AEA_FIXTURE_SHA256  $AEA_FIXTURE" | shasum -a 256 --check
+        run: |
+          if ! echo "$AEA_FIXTURE_SHA256  $AEA_FIXTURE" | shasum -a 256 --check; then
+            ls -l "$AEA_FIXTURE"
+            shasum -a 256 "$AEA_FIXTURE"
+            head -c 300 "$AEA_FIXTURE" | strings | head -5
+            exit 1
+          fi
       - name: Save fixture cache
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
