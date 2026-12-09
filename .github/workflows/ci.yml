@@ -88,8 +88,8 @@ jobs:
     # Dependabot) can't read; skip the job there instead of failing.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     env:
-      AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_beta_2.aea
-      AEA_FIXTURE_SHA256: 1d685d5c6b843a8ca46d34cf38134b72118af8caf28d9b5cfc0f91df4f2bfe64
+      AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
+      AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -102,7 +102,7 @@ jobs:
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: fixtures/Xcode_27.3_beta_2.aea
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
           key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
       - name: Download fixture
         if: steps.cache.outputs.cache-hit != 'true'
@@ -120,7 +120,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: fixtures/Xcode_27.3_beta_2.aea
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
           key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
       - run: cargo test --release --locked -- --ignored --nocapture fixture
 
