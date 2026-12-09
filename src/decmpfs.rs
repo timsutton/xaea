@@ -423,22 +423,22 @@ impl Encoder {
                 return Ok(ArenaPrepared::Inline { off, len: total });
             }
             // Try compressing into the 112-byte B-tree-embedded budget.
-            // Offer 256 bytes of output headroom because libcompression's
-            // LZBITMAP rejects tiny dst_size (<~192 B) even when the encoded
-            // stream fits in <= 112 bytes.
+            // Always offer a full 256 bytes of output headroom (even for
+            // 112..255 B inputs) because libcompression's LZBITMAP rejects
+            // tiny dst_size (<~192 B) even when the encoded stream fits in
+            // <= 112 bytes.
             const EMBED_TRY_CAP: usize = 256;
-            let try_cap = EMBED_TRY_CAP.min(data.len());
             let off = arena.len();
-            arena.reserve(HEADER_LEN + try_cap);
+            arena.reserve(HEADER_LEN + EMBED_TRY_CAP);
             arena.extend_from_slice(b"fpmc");
             arena.extend_from_slice(&TYPE_INLINE.to_le_bytes());
             arena.extend_from_slice(&size.to_le_bytes());
             let spare = arena.spare_capacity_mut();
-            // SAFETY: reserved HEADER_LEN + try_cap bytes; spare has >= try_cap bytes.
+            // SAFETY: reserved HEADER_LEN + EMBED_TRY_CAP bytes; spare has >= EMBED_TRY_CAP bytes.
             let n = prof::time(C::WCompress, || unsafe {
                 encode_raw(
                     spare.as_mut_ptr().cast::<u8>(),
-                    try_cap,
+                    EMBED_TRY_CAP,
                     data,
                     &mut self.scratch,
                 )
@@ -809,7 +809,8 @@ mod tests {
             // 112 incompressible bytes -> 129 B xattr spills to 4 KiB extent on APFS -> Plain.
             ("raw112", noise(112, 3), Outcome::Plain),
             ("raw3k", noise(3000, 1), Outcome::Plain),
-            // Highly repetitive <= 4 KiB compresses to <= 112 B payload -> 0-block inline.
+            // Highly repetitive <= 4 KiB (including 112..191 B) compresses to <= 112 B -> 0-block inline.
+            ("rep160", b"read me\n".repeat(20), Outcome::Compressed),
             ("rep400", b"read me\n".repeat(50), Outcome::Compressed),
             ("rep1k", vec![b'A'; 1024], Outcome::Compressed),
             // 4096 incompressible bytes -> Plain.
