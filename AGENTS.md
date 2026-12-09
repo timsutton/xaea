@@ -44,6 +44,7 @@ Only when explicitly asked to cut a release. The sequence is described in the he
 3. From up-to-date `main`, `git tag vX.Y.Z && git push origin vX.Y.Z`. Pushing a tag publishes a release, so confirm with the user first.
 4. The workflow builds and signs the assets, attests provenance and publishes the release, then opens a Homebrew tap PR for the user to merge.
 
+## Details
 
 - If you need more documentation, find it in the `doc` folder. This will have details about the AEA format as well as past investigations in attempting to improve the performance.
 
