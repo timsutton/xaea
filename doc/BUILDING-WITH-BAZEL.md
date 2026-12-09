@@ -15,15 +15,17 @@ same fat link-time optimization (LTO) mode as `cargo build --release`. To build
 and run in one command, use `bazel run //:xaea -- --help`.
 
 Make dependency changes in `Cargo.toml` and update `Cargo.lock` with Cargo.
-Bazel's Crate Universe regenerates the dependency targets from those files and
-uses the locked versions and manifest features. A genrule reads the package
-version from `Cargo.toml` for `xaea --version`. If you change the Rust edition,
-update `BUILD.bazel` to match.
+The `rules_rs` Bazel rules read those two files directly — there is no separate
+Bazel lockfile to keep in sync — and use the locked versions and manifest
+features. A genrule reads the package version from `Cargo.toml` for
+`xaea --version`. If you change the Rust edition, update `BUILD.bazel` and the
+toolchain declaration in `MODULE.bazel` to match.
 
-`MODULE.bazel.lock` records Bazel module resolution and the generated crate
-targets. CI rejects a stale lockfile. After changing dependencies or updating
-Bazel or its rules, run `bazel build //:xaea` and `bazel test //:tests`, then
-commit any changes to this file.
+`MODULE.bazel.lock` records Bazel module resolution, the pinned Rust toolchain
+archives, and the checksums of downloaded crates. CI rejects a stale lockfile.
+After changing dependencies or updating Bazel or its rules, run
+`bazel build //:xaea` and `bazel test //:tests`, then commit any changes to this
+file.
 
 ## Tests
 

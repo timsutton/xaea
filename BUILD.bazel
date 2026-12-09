@@ -1,12 +1,11 @@
-load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test", "rust_test_suite")
+load("@crates//xaea:data.bzl", "aliases", "all_crate_deps")
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_test_suite")
 
 platform(
     name = "remote_linux_arm64",
-    constraint_values = [
-        "@platforms//cpu:aarch64",
-        "@platforms//os:linux",
-    ],
+    parents = ["@rules_rs//rs/platforms:aarch64-unknown-linux-gnu"],
 )
 
 genrule(
@@ -33,45 +32,28 @@ rust_binary(
     compile_data = ["assets/AppleRootCA.pem"],
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":package_env"],
-    deps = all_crate_deps(
-        normal = True,
-        proc_macro = False,
-    ),
+    deps = all_crate_deps(normal = True),
 )
 
 rust_test(
     name = "unit_test",
     size = "small",
-    aliases = aliases(
-        normal_dev = True,
-        proc_macro_dev = True,
-    ),
+    aliases = aliases(),
     crate = ":xaea",
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True),
+    deps = all_crate_deps(normal = True, normal_dev = True),
 )
 
 rust_test_suite(
     name = "integration_tests",
     size = "small",
     srcs = glob(["tests/*.rs"]),
-    aliases = aliases(
-        normal = True,
-        normal_dev = True,
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
+    aliases = aliases(),
     data = [":xaea"] + glob([
         "tests/fixtures/*.aea",
         "tests/fixtures/*.json",
     ]),
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         "CARGO_BIN_EXE_xaea": "./$(rootpath :xaea)",
         # The test starts in the workspace's runfiles directory.
