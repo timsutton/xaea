@@ -64,7 +64,7 @@ pub(super) fn maybe_print(p: &Progress, nseg: usize) {
     let seg = p.seg_done.load(Relaxed);
     let bytes = p.bytes_out.load(Relaxed);
     eprintln!(
-        " ^T  seg {seg}/{nseg} ({:.0}%)  {:.2} GiB payload  {:.0} MiB/s  files {}  {secs:.1}s",
+        " seg {seg}/{nseg} ({:.0}%)  {:.2} GiB payload  {:.0} MiB/s  files {}  {secs:.1}s",
         100.0 * seg as f64 / nseg as f64,
         gib(bytes),
         bytes as f64 / secs / (1u64 << 20) as f64,
