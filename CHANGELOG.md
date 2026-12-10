@@ -39,7 +39,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 * End `SIGINFO` (Ctrl-T) / `SIGUSR1` progress reports with a newline instead of
   overwriting in place, preventing the macOS/BSD kernel `load:` line from
   interleaving with the previous status line.
-* Drop the hard-coded `^T` prefix from `SIGINFO` / `SIGUSR1` progress reports.
 
 ## 0.2.2 - 2026-12-05
 
