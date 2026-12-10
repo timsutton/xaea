@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 * `--decoder liblzma`: dropped the vendored xz-utils (`liblzma-sys`) decoder
   backend in favor of the `lzma-turbo` default (~39% faster on Apple
-  Silicon); `libcompression` (macOS) remains as a cross-check option.
+  Silicon).
 
 ## 0.3.0 - 2026-12-09
 
