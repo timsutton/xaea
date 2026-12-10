@@ -1,4 +1,4 @@
-//! Progress report on demand: on BSDs/macOS the tool answers `SIGINFO`
+//! Progress report on demand: on macOS the tool answers `SIGINFO`
 //! (Ctrl-T) with a one-line status, like `dd` and friends; on Linux, which
 //! has no SIGINFO, the same report is available via `SIGUSR1`.
 
@@ -32,14 +32,7 @@ extern "C" fn on_status(_sig: libc::c_int) {
     STATUS_WANTED.store(true, Relaxed);
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
+#[cfg(target_os = "macos")]
 const STATUS_SIG: libc::c_int = libc::SIGINFO;
 #[cfg(target_os = "linux")]
 const STATUS_SIG: libc::c_int = libc::SIGUSR1;

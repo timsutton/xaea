@@ -45,7 +45,7 @@
 //! slices simultaneously), far less in practice since most files hold only
 //! a slice or two and writers drain continuously.
 //!
-//! Status: on BSDs/macOS the tool answers `SIGINFO` (Ctrl-T) by printing a
+//! Status: on macOS the tool answers `SIGINFO` (Ctrl-T) by printing a
 //! one-line progress report, like `dd` and friends; on Linux, which has no
 //! SIGINFO, the same report is available via `SIGUSR1`.
 
