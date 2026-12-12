@@ -530,6 +530,7 @@ mod tests {
                 low_water: 2,
                 max_writers: 2,
                 overflow_writers: 2,
+                defer_budget: 0,
                 max_queued_items: 16,
                 max_queued_bytes: 1 << 20,
                 batch_max: 8,

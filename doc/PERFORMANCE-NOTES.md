@@ -1257,6 +1257,57 @@ the variants in reverse after the baseline.
   among queue quartiles and advancing to the next mkdir. It took 8.72 s vs
   8.60 s stock on M4 Pro. The extra queue work showed no clear payoff.
 
+## Deferring small files in the unified pool
+
+During a default Xcode 27.3 RC extraction, most of the regular files arrive
+early. While the filesystem is busy creating them, the parser stalls and
+decoded 16 MiB segments accumulate. Later the workers are busy compressing
+large files and the filesystem has capacity. With a quarter of the regular
+queue occupied, copy single-piece files up to 8 KiB into batches of 32.
+Run those batches on the same workers once the regular queue drops below
+one eighth and a filesystem slot is free, or when no other work remains.
+This only runs with compression and a separate I/O limit.
+
+The lifetime allowance is 48,000 files and the smallest of 128 MiB,
+1/16 of the read-ahead window and 1/64 of the archive's original size.
+It covers payload, paths and file entries. A separate capped index checks
+for possibly repeated destinations and conservatively drains the queue
+before reverting to ordinary scheduling on a match or non-ASCII name.
+One diagnostic run held 48,000 files in 1,500 batches with 117.1 MiB
+of payload. All the batches were claimed after segment 320 and before
+the parser finished.
+
+On the M4 Max (16 cores), compared with `de9bc47`, same release toolchain
+and warm Xcode 27.3 RC input, full verification, fresh APFS output trees,
+4 s between runs. Times are CLI seconds, excluding process startup.
+RSS is from `/usr/bin/time -l`.
+
+| Codec | Pairs | Mean baseline → deferred | Mean peak RSS | Time saved |
+|---|---:|---:|---:|---:|
+| Default LZBITMAP | 3 | 7.068 → 6.932 s | 3.44 → 2.52 GiB | 1.9% |
+| LZ4 | 2 | 5.819 → 5.769 s | 3.33 → 2.46 GiB | 0.9% |
+
+The default pairs in baseline/deferred seconds were 6.960/6.744,
+7.042/6.939 and 7.201/7.112, with the deferred build first in the
+first pair. LZ4 pairs were 5.872/5.807 and 5.767/5.730 in alternating
+order. The time differences were small relative to run-to-run variation.
+Peak RSS fell by 26–27% in these comparisons. Other archives may see
+higher memory use if the extra buffer does little to reduce the number
+of decoded segments in flight.
+
+Reducing the baseline to `--readahead 96` also cut its peak RSS to
+2.42 GiB. In two additional pairs it took 7.288/7.441 s compared with
+7.023/6.920 s for deferral at the default 160 segments (2.54 GiB).
+A recursive comparison checked file bytes, link targets, names, modes
+and flags against a stock extraction, including a deferred build run
+with `--readahead 8`. All trees used 4,047,008 KiB by `du -sk`.
+
+On the M4 Pro (14 cores), two default LZBITMAP pairs used
+`/usr/bin/time -l` wall time including startup. Baseline/deferred took
+8.47/8.49 s and 8.52/8.28 s in alternating order (means 8.495 → 8.385 s).
+Mean peak RSS fell 14%, from 3.44 to 2.97 GiB. Both machines ran builds
+based on `de9bc47` before the opt-in `--dedup` change.
+
 ## Re-measuring
 
 ```sh

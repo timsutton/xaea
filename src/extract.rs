@@ -1,23 +1,14 @@
 //! Parallel extraction of the AA01 payload.
 //!
-//! Pipeline: `D` decoder threads pread + LZMA-decode segments (out of
-//! order) → bounded channel → this thread reorders to strict payload order
-//! and runs the AA01 record parser → work items (mkdir / symlink / open /
-//! blob slices) are dispatched to `W` writer threads via per-writer
-//! channels. ALL filesystem syscalls execute on writers — or, for the final
-//! symlink pass only, on scoped helpers owned by one writer: the parser is
-//! pure CPU + dispatch (instrumentation showed parser-issued syscalls were
-//! the wall-clock bottleneck, not write throughput). Ordering rules:
+//! Workers share segment decoding, file compression and filesystem work.
+//! The parser consumes verified segments in order, turns records into queued
+//! tasks and streams multi-piece files to a single writer. Small files can
+//! be copied out of their segments into compact batches for later writes.
+//! Parent directories are created on demand if the first open fails with
+//! ENOENT. Each file's pieces reach its writer in record order.
 //!
-//! * files pick a writer by round-robin sequence — their Open and all blob
-//!   slices share that one FIFO channel;
-//! * directories hash-route by path, and file parents are additionally
-//!   created on demand (only when the file's open fails with ENOENT), so
-//!   no cross-channel ordering assumption is ever made;
-//! * blob pieces are zero-copy Arc<[u8]> views of decoded segment buffers,
-//!   `pwrite`d at explicit offsets;
-//! * **symlinks and non-default directory modes run as a final pass** on
-//!   one writer after the stream ends (bsdtar/unxip policy): while records
+//! * **Symlinks and non-default directory modes run as a final pass** after
+//!   all stream-phase workers have joined (bsdtar/unxip policy). While records
 //!   stream, no archive-created symlink exists yet, so no file write can be
 //!   redirected through one; within the final pass, a symlink whose path
 //!   traverses an earlier archive symlink is refused (classic tar link
@@ -38,12 +29,11 @@
 //! SHA-256 pass while keeping all signature/chain/MAC checks; `--no-verify`
 //! skips all of it.
 //!
-//! Memory: decoded buffers are bounded by the decoder channel (≈2× the
-//! decoder count in flight); writer queues add at most writers × queue(32)
-//! × segment_size — on a 15-decoder/6-writer machine with 16 MiB segments
-//! that is a ~3 GiB pinned *worst* case (every queue full of whole-segment
-//! slices simultaneously), far less in practice since most files hold only
-//! a slice or two and writers drain continuously.
+//! Memory: the read-ahead limit bounds in-flight decoded segments. Tasks
+//! can pin segments after parsing, except for deferred files, which own
+//! compact copies budgeted separately from the regular queue (up to
+//! 128 MiB for payloads, paths and file entries plus allocation overhead
+//! and a bounded index of path fingerprints).
 //!
 //! Status: on macOS the tool answers `SIGINFO` (Ctrl-T) by printing a
 //! one-line progress report, like `dd` and friends; on Linux, which has no
@@ -351,6 +341,7 @@ fn extract_body(
     const MAX_QUEUED_BYTES: usize = 256 << 20;
     let low_water = 4.min(readahead);
 
+    let window = (readahead as u64).saturating_mul(u64::from(env.root.segment_size));
     let pool = Arc::new(SharedPool::new(
         PoolConfig {
             nseg,
@@ -358,6 +349,11 @@ fn extract_body(
             low_water,
             max_writers,
             overflow_writers,
+            // Scale the deferral budget down with both archive size and
+            // read-ahead. Only compressed runs with an I/O gate use it.
+            defer_budget: (window / 16)
+                .min(env.root.original_size / 64)
+                .min(128 << 20) as usize,
             max_queued_items: MAX_QUEUED_ITEMS,
             max_queued_bytes: MAX_QUEUED_BYTES,
             batch_max: BATCH_MAX,
@@ -374,7 +370,6 @@ fn extract_body(
     // Bound the compression cache by both archive size and read-ahead so
     // small archives and memory-constrained runs keep a small working set.
     let cache = compress_algo.map(|algo| {
-        let window = (readahead as u64).saturating_mul(u64::from(env.root.segment_size));
         Arc::new(decmpfs::ChunkCache::new(
             algo,
             (window / 8).min(env.root.original_size / 32),

@@ -2,10 +2,8 @@
 //!
 //! Replaces the rigid `D decoders` + `W writers` split and per-writer
 //! `sync_channel(32)` queues with:
-//! * a single shared bounded work queue (`stream_q` + `work_q`) that writers
-//!   pull from in small batches (keeping a directory's `Mkdir` and its files
-//!   together, eliminating head-of-line blocking, `Mkdir` vs `Open` races, and
-//!   per-item channel mutex thrashing);
+//! * priority for streams, directory-aware batches for ordinary tasks and
+//!   a bounded backlog of small files copied out of decoded segments;
 //! * a unified worker pool where every thread can both decode segments and
 //!   encode/write files — automatically shifting cores between decoding,
 //!   pure-CPU compression, and APFS metadata syscalls across both phases of
@@ -14,13 +12,16 @@
 //!   and LZBITMAP/LZ4 encode scale to all cores without oversubscribing APFS
 //!   metadata locks.
 
+mod deferred;
+
 use crate::aa::Piece;
 use crate::prof::{self, C};
+use deferred::Deferred;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Multi-piece file streamed from the parser (only ~0.5% of Xcode files cross
 /// a 16 MiB segment boundary).
@@ -121,6 +122,7 @@ impl IoGate {
 }
 
 struct State {
+    deferred: Deferred,
     stream_q: VecDeque<StreamTask>,
     work_q: VecDeque<BatchTask>,
     queued_items: usize,
@@ -133,12 +135,19 @@ struct State {
     aborted: bool,
 }
 
+impl State {
+    fn queues_empty(&self) -> bool {
+        self.work_q.is_empty() && self.stream_q.is_empty() && self.deferred.is_empty()
+    }
+}
+
 pub(super) struct PoolConfig {
     pub(super) nseg: usize,
     pub(super) readahead: usize,
     pub(super) low_water: usize,
     pub(super) max_writers: usize,
     pub(super) overflow_writers: usize,
+    pub(super) defer_budget: usize,
     pub(super) max_queued_items: usize,
     pub(super) max_queued_bytes: usize,
     pub(super) batch_max: usize,
@@ -156,11 +165,17 @@ pub(super) struct SharedPool {
 
 impl SharedPool {
     pub(super) fn new(cfg: PoolConfig, io_gate: Option<Arc<IoGate>>) -> Self {
+        let deferred = Deferred::new(if io_gate.is_some() {
+            cfg.defer_budget
+        } else {
+            0
+        });
         SharedPool {
             cfg,
             io_gate,
             aborted: AtomicBool::new(false),
             state: Mutex::new(State {
+                deferred,
                 stream_q: VecDeque::new(),
                 work_q: VecDeque::new(),
                 queued_items: 0,
@@ -177,14 +192,43 @@ impl SharedPool {
         }
     }
 
+    // Called by the parser before submitting each regular file. All prior
+    // stream senders have closed here, so waiting for writers cannot strand
+    // a worker waiting for a Piece from this thread.
+    fn observe_file<'a>(
+        &self,
+        mut st: MutexGuard<'a, State>,
+        path: &Path,
+    ) -> MutexGuard<'a, State> {
+        if st.deferred.needs_drain(path) {
+            while !st.aborted && (!st.queues_empty() || st.active_writers > 0) {
+                st = self.cv_parser.wait(st).unwrap();
+            }
+        }
+        st
+    }
+
     pub(super) fn push_task(&self, task: BatchTask) -> bool {
         let bytes = task.payload_bytes();
         let mut st = self.state.lock().unwrap();
+        if let BatchTask::WriteFile { path, .. } | BatchTask::EmptyFile { path, .. } = &task {
+            st = self.observe_file(st, path);
+        }
+        if st.aborted {
+            return false;
+        }
+        let task = if st.queued_items >= self.cfg.max_queued_items / 4 {
+            let Some(task) = st.deferred.try_pack(task, self.cfg.batch_max) else {
+                return true;
+            };
+            task
+        } else {
+            task
+        };
         // Wait only when queue is full; always allow an oversized single file
         // once the queue is empty so we can never deadlock on >max_queued_bytes.
-        if !st.aborted
-            && (st.queued_items >= self.cfg.max_queued_items
-                || (st.queued_items > 0 && st.queued_bytes + bytes > self.cfg.max_queued_bytes))
+        if st.queued_items >= self.cfg.max_queued_items
+            || (st.queued_items > 0 && st.queued_bytes + bytes > self.cfg.max_queued_bytes)
         {
             st = prof::time(C::PSend, || {
                 let mut g = st;
@@ -211,6 +255,7 @@ impl SharedPool {
 
     pub(super) fn push_stream(&self, task: StreamTask) -> bool {
         let mut st = self.state.lock().unwrap();
+        st = self.observe_file(st, &task.path);
         if st.aborted {
             return false;
         }
@@ -250,7 +295,10 @@ impl SharedPool {
             // Drop queued StreamTask receivers immediately so the parser never
             // blocks in `tx.send()` waiting for a stream that will never run.
             let streams = std::mem::take(&mut st.stream_q);
-            let work = std::mem::take(&mut st.work_q);
+            let work = (
+                std::mem::take(&mut st.work_q),
+                std::mem::take(&mut st.deferred),
+            );
             st.queued_items = 0;
             st.queued_bytes = 0;
             self.cv_worker.notify_all();
@@ -269,9 +317,12 @@ impl SharedPool {
     pub(super) fn finish_write(&self) {
         let mut st = self.state.lock().unwrap();
         st.active_writers -= 1;
-        if st.work_closed && st.work_q.is_empty() && st.stream_q.is_empty() {
+        if st.active_writers == 0 {
+            self.cv_parser.notify_one();
+        }
+        if st.work_closed && st.queues_empty() {
             self.cv_worker.notify_all();
-        } else if !st.work_q.is_empty() || !st.stream_q.is_empty() {
+        } else if !st.queues_empty() {
             self.cv_worker.notify_one();
         }
     }
@@ -341,6 +392,24 @@ impl SharedPool {
                     .io_gate
                     .as_ref()
                     .is_some_and(|g| g.in_flight() >= g.cap() + 2);
+            // Hysteresis: park at 1/4 of the queue, drain below 1/8 when
+            // the I/O gate has room. If no decode or normal job remains,
+            // always make progress even with every permit in use.
+            if !st.deferred.is_empty()
+                && st.active_writers < self.cfg.max_writers
+                && ((st.work_q.is_empty() && !can_decode)
+                    || (st.queued_items < self.cfg.max_queued_items / 8
+                        && self
+                            .io_gate
+                            .as_ref()
+                            .is_some_and(|g| g.in_flight() < g.cap())))
+            {
+                let chunk = st.deferred.pop().unwrap();
+                st.active_writers += 1;
+                drop(st);
+                chunk.unpack(&mut batch_buf);
+                return Job::Batch(batch_buf);
+            }
             if !st.work_q.is_empty() && st.active_writers < self.cfg.max_writers && !io_congested {
                 Self::pop_batch(&mut st, &self.cfg, &mut batch_buf);
                 st.active_writers += 1;
@@ -363,17 +432,16 @@ impl SharedPool {
                 self.cv_parser.notify_one();
                 return Job::Batch(batch_buf);
             }
-            if st.work_closed && st.work_q.is_empty() && st.stream_q.is_empty() {
+            if st.work_closed && st.queues_empty() {
                 self.cv_worker.notify_all();
-            }
-            if st.work_closed
-                && st.work_q.is_empty()
-                && st.stream_q.is_empty()
-                && st.next_seg >= self.cfg.nseg
-            {
-                return Job::Done;
+                if st.next_seg >= self.cfg.nseg {
+                    return Job::Done;
+                }
             }
             st = prof::time(C::WRecv, || self.cv_worker.wait(st).unwrap());
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
