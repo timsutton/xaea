@@ -3,7 +3,7 @@
 
 use super::pool::{BatchTask, IoGate, SharedPool, StreamTask};
 use crate::aa::Piece;
-use crate::decmpfs::{self, ArenaPrepared, CompressAlgo};
+use crate::decmpfs::{self, ArenaPrepared};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
@@ -83,7 +83,7 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(root: PathBuf, umask: u32, compress: Option<CompressAlgo>) -> Self {
+    pub(super) fn new(root: PathBuf, umask: u32, enc: Option<decmpfs::Encoder>) -> Self {
         let mut root_bytes = root.as_os_str().as_bytes().to_vec();
         while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
             root_bytes.pop();
@@ -97,7 +97,7 @@ impl Writer {
             c_path: Vec::with_capacity(512),
             batch_arena: Vec::with_capacity(256 << 10),
             prepared: Vec::with_capacity(48),
-            enc: compress.map(decmpfs::Encoder::new),
+            enc,
             refused: 0,
         }
     }
@@ -542,7 +542,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        for compress in [None, Some(CompressAlgo::Lzbitmap)] {
+        for compress in [None, Some(decmpfs::CompressAlgo::Lzbitmap)] {
             let pool = test_pool();
             let (tx, rx) = sync_channel::<Piece>(2);
             tx.send(make_piece(b'a')).unwrap();
@@ -556,7 +556,7 @@ mod tests {
             let d = dir.clone();
             let p = pool.clone();
             let handle = std::thread::spawn(move || {
-                let mut w = Writer::new(d, 0o022, compress);
+                let mut w = Writer::new(d, 0o022, compress.map(decmpfs::Encoder::new));
                 w.run_stream(task, None, &p)
             });
             // Keep `tx` alive across `abort()` to simulate the parser holding it.

@@ -1089,6 +1089,41 @@ adding opt-in speed/size tradeoffs down to **5.40 s** compressed (`--compress-al
    with `--compress-algo=lz4`, and **4.79 → 4.50 s** / **5.98 → 5.71 s** with
    `--no-compress`).
 
+## Reusing compressed chunks across files
+
+The Xcode 27.3 RC repeats about 1.68 GB of 64 KiB chunks (including short
+final chunks) in files over 4 KiB. Many duplicates are thousands of chunks
+apart. A prototype retaining the last encoded chunk per hash slot added
+roughly 600 MB of RSS without a consistent wall-time win. A byte-bounded
+FIFO per shard keeps more small encodings resident. It admits chunks that
+compress to at most 4/9 of their input size, a cutoff that kept about 1 GB
+of potential hits in a 256 MiB FIFO simulation on this fixture. A sampled
+fingerprint selects a candidate. The encoder decompresses it and checks
+the entire length and contents before reusing it. No cache survives the
+extraction. LZ4, plain writes and dry runs skip caching.
+
+Measured 2026-12-12 against `756808c`, release builds, same RC as above,
+full verification, fresh APFS output directories, alternating pair order
+and 2 s to settle after cleanup. Times include process startup
+(`/usr/bin/time -l`). RSS is the maximum observed for each build.
+
+| Machine / codec | Pairs | Baseline mean | With cache | Wall reduction | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| M4 Max / default LZBITMAP | 5 | 6.934 s | 6.858 s | 1.1% | 3.12 → 3.37 GiB |
+| M4 Pro / LZFSE | 2 | 11.500 s | 10.995 s | 4.4% | 3.13 → 3.36 GiB |
+
+M4 Max baseline / cached seconds in pair order were 6.91/7.18, 6.85/6.67,
+6.94/6.76, 6.90/6.84 and 7.07/6.84. The first cached launch took 7.18 s
+including startup while the extractor reported 6.6 s. Excluding the first
+pair gives 6.94 → 6.78 s (2.3%). Mean CPU time across all five pairs fell
+from 94.94 to 92.96 core-seconds. The default gain is small relative to
+run-to-run variation. M4 Pro LZFSE pairs were 11.52/10.91 and 11.48/11.08.
+
+The cache holds at most 256 MiB of payload plus 3 MiB of index entries on
+64-bit systems. The payload budget also respects 1/8 of the requested
+read-ahead window and 1/32 of the uncompressed archive size. Archives
+with few duplicates may see no benefit.
+
 ## Re-measuring
 
 ```sh
