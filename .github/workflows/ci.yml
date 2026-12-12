@@ -277,7 +277,13 @@ jobs:
           open -g -j -n "$APP"
           for _ in $(seq 1 60); do
             if pgrep -f "$EXE" >/dev/null; then
-              echo "launched: $EXE"
+              echo "launched: $EXE; checking it stays up"
+              sleep 15
+              if ! pgrep -f "$EXE" >/dev/null; then
+                echo "::error::App exited within 15s of launching"
+                exit 1
+              fi
+              lsappinfo list | grep -F "$APP" || true
               pkill -f "$EXE" || true
               exit 0
             fi
