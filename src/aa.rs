@@ -109,13 +109,7 @@ impl<P: Sink> Stream<P> {
                         if data.len() - p >= body_len {
                             let rec = parse_record(&data[p..p + body_len])?;
                             p += body_len;
-                            let dat = rec.dat;
-                            self.sink.record(&rec)?;
-                            self.state = if dat > 0 {
-                                State::Blob(dat)
-                            } else {
-                                State::Header
-                            };
+                            finalize_record(&mut self.sink, &mut self.state, &rec)?;
                         } else {
                             self.state = State::Body(size);
                         }
@@ -141,13 +135,7 @@ impl<P: Sink> Stream<P> {
                     if self.buf.is_empty() && data.len() - p >= body_len {
                         let rec = parse_record(&data[p..p + body_len])?;
                         p += body_len;
-                        let dat = rec.dat;
-                        self.sink.record(&rec)?;
-                        self.state = if dat > 0 {
-                            State::Blob(dat)
-                        } else {
-                            State::Header
-                        };
+                        finalize_record(&mut self.sink, &mut self.state, &rec)?;
                         continue;
                     }
                     let need = body_len - self.buf.len();
@@ -156,14 +144,8 @@ impl<P: Sink> Stream<P> {
                     p += take;
                     if self.buf.len() == body_len {
                         let rec = parse_record(&self.buf)?;
-                        let dat = rec.dat;
-                        self.sink.record(&rec)?;
+                        finalize_record(&mut self.sink, &mut self.state, &rec)?;
                         self.buf.clear();
-                        self.state = if dat > 0 {
-                            State::Blob(dat)
-                        } else {
-                            State::Header
-                        };
                     }
                 }
                 State::Blob(rem) => {
@@ -198,6 +180,28 @@ impl<P: Sink> Stream<P> {
     pub fn into_sink(self) -> P {
         self.sink
     }
+}
+
+/// Hand a fully parsed record to the sink and advance the state machine:
+/// `dat > 0` enters the [`State::Blob`] countdown, otherwise straight back
+/// to [`State::Header`]. Shared by the three record-finalize sites in
+/// [`Stream::feed`] so their transitions cannot drift apart.
+///
+/// A free function over disjoint stream parts rather than a `&mut self`
+/// method because on the accumulate path `rec` borrows `self.buf` (the parse
+/// is zero-copy), which a whole-`self` borrow would conflict with.
+fn finalize_record<P: Sink + ?Sized>(
+    sink: &mut P,
+    state: &mut State,
+    rec: &Record<'_>,
+) -> Result<()> {
+    sink.record(rec)?;
+    *state = if rec.dat > 0 {
+        State::Blob(rec.dat)
+    } else {
+        State::Header
+    };
+    Ok(())
 }
 
 /// Parse a record body (everything after the 6-byte header).
@@ -385,6 +389,25 @@ mod tests {
             want.extend_from_slice(&blob2);
             assert_eq!(got, want, "blob bytes, chunk={chunk}");
         }
+    }
+
+    #[test]
+    fn record_split_between_header_and_body() {
+        // Header in one feed, whole body in the next: pins the State::Body fast
+        // path, which the chunking sweep above only reaches incidentally.
+        let file = file_rec("f", 3);
+        let mut st = Stream::new(Ev {
+            recs: vec![],
+            blob: vec![],
+        });
+        st.feed(&SegBuf::from(file[..6].to_vec())).unwrap();
+        st.feed(&SegBuf::from(file[6..].to_vec())).unwrap();
+        st.feed(&SegBuf::from(vec![7u8; 3])).unwrap();
+        st.finish().unwrap();
+        let Ev { recs, blob: got } = st.into_sink();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].dat, 3);
+        assert_eq!(got, vec![7u8; 3]);
     }
 
     #[test]
