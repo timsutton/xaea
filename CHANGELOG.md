@@ -14,6 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+* During compressed extraction on macOS, `xaea` can now defer small writes
+  when the filesystem is busy. On an M4 Max this reduced peak memory by
+  about 27% and cut default Xcode 27.3 RC extraction time by about 2%.
 * On little-endian ARM64 (Apple Silicon and Linux aarch64), LZMA decoding now
   uses an optimized `lzma-turbo` fork (`timsutton/lzma-turbo`) with 4/8-byte
   match copies and branchless matched-literal normalization (~5% faster
