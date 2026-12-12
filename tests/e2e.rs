@@ -115,6 +115,19 @@ fn dedup_preserves_verified_tree_and_dry_run() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn dedup_help_is_macos_only() {
+    for flag in ["-h", "--help"] {
+        let run = xaea().args(["extract", flag]).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).contains("--dedup"),
+            cfg!(target_os = "macos"),
+            "{flag}"
+        );
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn dedup_requires_macos() {

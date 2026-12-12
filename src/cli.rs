@@ -107,7 +107,8 @@ pub struct ExtractArgs {
     /// Save disk space by cloning duplicate files on APFS (macOS only).
     /// Files remain independently editable. May slow extraction. Falls
     /// back to ordinary writes when cloning is unavailable.
-    #[arg(long)]
+    #[cfg_attr(target_os = "macos", arg(long))]
+    #[cfg_attr(not(target_os = "macos"), arg(skip))]
     pub dedup: bool,
     /// Store files using APFS compression (default on macOS)
     #[arg(long, overrides_with = "no_compress")]

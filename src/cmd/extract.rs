@@ -12,9 +12,6 @@ use std::time::Instant;
 
 pub fn run(args: &ExtractArgs) -> Result<()> {
     args.decoder.check_available().with_exit(Exit::Usage)?;
-    if args.dedup && !cfg!(target_os = "macos") {
-        bail_exit!(Exit::Usage, "--dedup is only available on macOS");
-    }
     let out = args.out_dir.as_path();
     if out == Path::new("-") {
         bail_exit!(
