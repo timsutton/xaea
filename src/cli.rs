@@ -121,15 +121,22 @@ pub struct ExtractArgs {
         long,
         value_enum,
         conflicts_with = "no_compress",
-        hide_possible_values = true,
-        help = "\
-APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)
+        hide_possible_values = cfg!(target_os = "macos")
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        arg(help = "APFS compression algorithm (macOS only). Linux warns and writes plain files.")
+    )]
+    #[cfg_attr(
+        target_os = "macos",
+        arg(help = "\
+APFS compression algorithm (implies --compress; macOS only; default: mixed)
 
 Possible values:
-- lzbitmap: Default; matches Apple's extractor
+- lzbitmap: Matches Apple's extractor
 - lz4:      ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
-- mixed:    LZ4 for small files and likely text, LZBITMAP otherwise. Requires macOS 27+ for LZ4 and falls back to LZBITMAP when unsupported.
-- lzfse:    ~7% less disk space than lzbitmap at slower extraction speed"
+- mixed:    Default. Uses LZ4 for small files and likely text, LZBITMAP otherwise. Falls back to LZBITMAP when LZ4 is unsupported.
+- lzfse:    ~7% less disk space than lzbitmap at slower extraction speed")
     )]
     pub compress_algo: Option<CompressAlgo>,
 }
@@ -176,10 +183,5 @@ impl ExtractArgs {
         } else {
             Compress::Off
         }
-    }
-
-    /// Requested APFS compression algorithm (defaults to `lzbitmap`).
-    pub fn compress_algo(&self) -> CompressAlgo {
-        self.compress_algo.unwrap_or_default()
     }
 }

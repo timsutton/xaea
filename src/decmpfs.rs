@@ -10,7 +10,7 @@
 //!
 //! Supported algorithms (`--compress-algo`):
 //!
-//! * **`lzbitmap`** (default, types **13 / 14**, macOS 12+): what Apple's
+//! * **`lzbitmap`** (types **13 / 14**, macOS 12+): what Apple's
 //!   `archiveutil extractXcodeAEA` writes; balanced speed and ~61% disk
 //!   savings on Xcode;
 //! * **`lz4`** (types **15 / 16**, macOS 27+): ~3.2× faster encoding and faster
@@ -19,7 +19,7 @@
 //!   `AppleFSCompression` (rejected on macOS 15 and 26.7.2, decoded natively on
 //!   macOS 27.2.1+); probe-gated at runtime with fallback to `lzbitmap` on older
 //!   kernels;
-//! * **`mixed`** chooses LZ4 for small or text-like single-piece files and
+//! * **`mixed`** (macOS default) chooses LZ4 for small or text-like single-piece files and
 //!   cached LZBITMAP for everything else, including streamed files.
 //! * **`lzfse`** (types **11 / 12**, macOS 10.11+): ~7% smaller on disk than
 //!   `lzbitmap` at ~0.5× encoding speed, and supported on older macOS.
@@ -76,12 +76,14 @@ const TYPE_LZ4_RSRC: u32 = 16;
 /// APFS transparent compression (`decmpfs`) algorithm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CompressAlgo {
-    /// Default; matches Apple's extractor
-    #[default]
+    /// Matches Apple's extractor
+    #[cfg_attr(not(target_os = "macos"), default)]
     Lzbitmap,
     /// ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
     Lz4,
     /// LZ4 for small files and likely text, LZBITMAP otherwise (macOS 27+, falls back to LZBITMAP)
+    #[cfg_attr(target_os = "macos", default)]
+    #[cfg_attr(not(target_os = "macos"), value(skip))]
     Mixed,
     /// ~7% less disk space than lzbitmap at slower extraction speed
     Lzfse,

@@ -7,7 +7,7 @@ re-measure. Read this before "optimizing" anything — several obvious
 ideas are already in the code, and several others were proven useless or
 harmful on APFS.
 
-## Current benchmarks
+## Benchmarks before mixed compression
 
 Measured 2026-12-09 on `origin/main` at rev `a29c8b8` (post-PRs #141, #142,
 #145, #146) using `hyperfine 2.0.0` (`-N`, 1 warmup + 5 timed runs per variant,
@@ -22,7 +22,7 @@ Fixture: `fixtures/Xcode_27.3_Release_Candidate.aea` — 2.02 GiB compressed
 
 | variant | wall (mean ± σ) | min | CPU | peak RSS | MiB/s (stream) | on disk (`du`) | vs `archiveutil` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `xaea` *(defaults: `lzbitmap`, full verify)* | **6.70 ± 0.04 s** | 6.67 s | 91.7 s | 2.75 GiB | 1,489 | 3.86 GiB | **5.7×** |
+| `xaea --compress-algo=lzbitmap` *(full verify)* | **6.70 ± 0.04 s** | 6.67 s | 91.7 s | 2.75 GiB | 1,489 | 3.86 GiB | **5.7×** |
 | `xaea --no-checksums` | 6.54 ± 0.03 s | 6.51 s | 88.7 s | 3.05 GiB | 1,525 | 3.86 GiB | 5.8× |
 | `xaea --compress-algo=lz4` | 5.57 ± 0.07 s | 5.51 s | 74.5 s | 2.69 GiB | 1,792 | 4.64 GiB | 6.8× |
 | `xaea --compress-algo=lz4 --no-checksums` | **5.40 ± 0.04 s** | 5.34 s | 71.4 s | 3.04 GiB | 1,850 | 4.64 GiB | **7.1×** |
@@ -37,7 +37,7 @@ Fixture: `fixtures/Xcode_27.3_Release_Candidate.aea` — 2.02 GiB compressed
 
 | variant | wall (mean ± σ) | min | CPU | peak RSS | MiB/s (stream) | on disk (`du`) | vs `archiveutil` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `xaea` *(defaults: `lzbitmap`, full verify)* | **8.44 ± 0.08 s** | 8.36 s | 95.8 s | 3.11 GiB | 1,183 | 3.86 GiB | **4.3×** |
+| `xaea --compress-algo=lzbitmap` *(full verify)* | **8.44 ± 0.08 s** | 8.36 s | 95.8 s | 3.11 GiB | 1,183 | 3.86 GiB | **4.3×** |
 | `xaea --no-checksums` | 8.22 ± 0.05 s | 8.14 s | 91.9 s | 3.13 GiB | 1,214 | 3.86 GiB | 4.5× |
 | `xaea --compress-algo=lz4` | 6.97 ± 0.04 s | 6.92 s | 77.7 s | 3.24 GiB | 1,431 | 4.64 GiB | 5.3× |
 | `xaea --compress-algo=lz4 --no-checksums` | **6.76 ± 0.05 s** | 6.70 s | 74.1 s | 3.28 GiB | 1,476 | 4.64 GiB | **5.4×** |
@@ -1097,10 +1097,10 @@ were at most 4 KiB. Using LZ4 only up to 8 KiB saved little CPU time.
 Larger text files offered more encoding work per file and relatively
 little extra space compared with switching the entire tree to LZ4.
 
-`--compress-algo mixed` uses LZ4 for single-piece files up to 4 KiB and
-for larger single-piece files when at least 95% of the first 4 KiB is
-printable ASCII, tab, CR or LF. All other files, including files that
-span segments, use LZBITMAP with the normal chunk cache. Each file goes
+The macOS default, `--compress-algo mixed`, uses LZ4 for single-piece
+files up to 4 KiB and for larger single-piece files when at least 95%
+of the first 4 KiB is printable ASCII, tab, CR or LF. All other files,
+including files spanning segments, use cached LZBITMAP. Each file goes
 through only one encoder. The kernel and output volume must support both
 formats. As with explicit LZ4, older systems may be unable to read the
 result if the compressed representation is preserved during transfer.
@@ -1285,7 +1285,7 @@ the variants in reverse after the baseline.
   this would also require handling replacement or modification of a source.
 - The 64 KiB cutoff saved about 4–5% in these runs for 501 MiB more per
   install. The existing LZ4 option on supported macOS versions gives a
-  larger speedup per additional MiB (see current benchmarks).
+  larger speedup per additional MiB (see the original benchmarks).
 - A separate scheduling probe spread batches across directories by rotating
   among queue quartiles and advancing to the next mkdir. It took 8.72 s vs
   8.60 s stock on M4 Pro. The extra queue work showed no clear payoff.

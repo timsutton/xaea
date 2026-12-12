@@ -226,20 +226,27 @@ fn synthetic_extract_fidelity_compressed() {
     }
     let compressed =
         |p: &str| fs::symlink_metadata(out.join(p)).unwrap().st_flags() & libc_uf_compressed() != 0;
-    // Inline xattr, multi-chunk resource fork, both also read-only (0444).
-    for p in [
-        "T/plain.txt",
-        "T/exec.sh",
-        "T/readonly.txt",
-        "T/readonly-big.txt",
-    ] {
+    // Inline xattr, multi-chunk resource fork, including read-only (0444).
+    // T/readonly.txt is 400 B: LZBITMAP shrinks it below APFS's 112 B
+    // embedded-xattr payload limit, while LZ4 encodes it to 154 B and
+    // leaves it plain (same 1 APFS block, fewer syscalls).
+    for p in ["T/plain.txt", "T/exec.sh", "T/readonly-big.txt"] {
         assert!(compressed(p), "{p} should be stored compressed");
+    }
+    if stats["compress_algo"] == "lzbitmap" {
+        assert!(
+            compressed("T/readonly.txt"),
+            "T/readonly.txt should be stored compressed under lzbitmap"
+        );
     }
     // Random bytes don't shrink by a block; empty files stay plain.
     for p in ["T/big.bin", "T/empty.bin"] {
         assert!(!compressed(p), "{p} should stay plain");
     }
-    assert_eq!(stats["compress_algo"], "lzbitmap");
+    // Probe support on the same volume rather than assuming an OS version.
+    let (mixed_dir, _, mixed) = extract_fidelity("explicit-mixed", &["--compress-algo=mixed"]);
+    assert_eq!(stats["compress_algo"], mixed["compress_algo"]);
+    fs::remove_dir_all(mixed_dir).unwrap();
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -255,7 +262,7 @@ fn synthetic_extract_compress_algos() {
             fs::remove_dir_all(&dir).ok();
             continue;
         }
-        // On kernels without decmpfs types 15/16, lz4 falls back to lzbitmap with a warning.
+        // Without decmpfs types 15/16, both LZ4 policies fall back to LZBITMAP.
         let used = stats["compress_algo"]
             .as_str()
             .expect("compress_algo string");
@@ -268,6 +275,9 @@ fn synthetic_extract_compress_algos() {
             fs::symlink_metadata(out.join(p)).unwrap().st_flags() & libc_uf_compressed() != 0
         };
         assert!(compressed("T/plain.txt"), "{algo}: T/plain.txt");
+        if matches!(used, "lzbitmap" | "lzfse") {
+            assert!(compressed("T/readonly.txt"), "{algo}: T/readonly.txt");
+        }
         assert!(
             compressed("T/readonly-big.txt"),
             "{algo}: T/readonly-big.txt"
@@ -276,6 +286,28 @@ fn synthetic_extract_compress_algos() {
         assert!(!compressed("T/empty.bin"), "{algo}: T/empty.bin");
         fs::remove_dir_all(&dir).ok();
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_stays_plain_and_rejects_mixed() {
+    for flags in [&[][..], &["--compress-algo=lzbitmap"]] {
+        let (dir, _, stats) = extract_fidelity("linux-plain", flags);
+        assert_eq!(stats["compressed"], false);
+        assert!(stats["compress_algo"].is_null());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    for flag in ["-h", "--help"] {
+        let run = xaea().args(["extract", flag]).output().unwrap();
+        assert!(run.status.success());
+        assert!(!String::from_utf8_lossy(&run.stdout).contains("mixed"));
+    }
+    let run = xaea()
+        .args(["extract", "--compress-algo=mixed", "unused.aea"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("mixed"));
 }
 
 #[test]
@@ -315,6 +347,9 @@ fn extract_fidelity(tag: &str, extra: &[&str]) -> (PathBuf, PathBuf, Value) {
         "extract: {}",
         String::from_utf8_lossy(&run.stderr)
     );
+    if extra.is_empty() {
+        assert!(!String::from_utf8_lossy(&run.stderr).contains("falling back"));
+    }
     let stats: Value = serde_json::from_slice(&run.stdout).unwrap();
 
     // Record counts the extractor reports.
