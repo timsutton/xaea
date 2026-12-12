@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+* On macOS, `extract --dedup` can save disk space by storing duplicate files
+  as independently editable APFS clones. It may slow extraction and is off by default.
+
 ### Changed
 
 * On little-endian ARM64 (Apple Silicon and Linux aarch64), LZMA decoding now

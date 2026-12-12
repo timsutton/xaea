@@ -104,6 +104,11 @@ pub struct ExtractArgs {
     /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
+    /// Save disk space by cloning duplicate files on APFS (macOS only).
+    /// Files remain independently editable. May slow extraction. Falls
+    /// back to ordinary writes when cloning is unavailable.
+    #[arg(long)]
+    pub dedup: bool,
     /// Store files using APFS compression (default on macOS)
     #[arg(long, overrides_with = "no_compress")]
     pub compress: bool,

@@ -12,6 +12,9 @@ use std::time::Instant;
 
 pub fn run(args: &ExtractArgs) -> Result<()> {
     args.decoder.check_available().with_exit(Exit::Usage)?;
+    if args.dedup && !cfg!(target_os = "macos") {
+        bail_exit!(Exit::Usage, "--dedup is only available on macOS");
+    }
     let out = args.out_dir.as_path();
     if out == Path::new("-") {
         bail_exit!(
@@ -62,6 +65,8 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
             extract::default_readahead(extract::physical_ram(), largest, decoders)
         }),
         prealloc: args.prealloc,
+        #[cfg(target_os = "macos")]
+        dedup: args.dedup,
         verify: !args.no_verify,
         checksums: !args.no_verify && !args.no_checksums,
         decoder: args.decoder,
@@ -71,28 +76,34 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     let secs = t0.elapsed().as_secs_f64();
     let rate = st.bytes as f64 / secs / (1u64 << 20) as f64;
     if args.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "out": out.display().to_string(),
-                "dry_run": args.dry_run,
-                "verified": opts.verify,
-                "checksums": opts.checksums,
-                "decoder": args.decoder.name(),
-                "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
-                "dirs": st.dirs, "files": st.files, "links": st.links,
-                "bytes": st.bytes, "compressed": st.compressed,
-                "compress_algo": st.compress_algo.map(CompressAlgo::name),
-                "seconds": secs, "mib_per_s": rate,
-            })
-        );
+        let mut summary = serde_json::json!({
+            "out": out.display().to_string(),
+            "dry_run": args.dry_run,
+            "verified": opts.verify,
+            "checksums": opts.checksums,
+            "decoder": args.decoder.name(),
+            "decoders": opts.decoders, "writers": opts.writers, "readahead": opts.readahead,
+            "dirs": st.dirs, "files": st.files, "links": st.links,
+            "bytes": st.bytes, "compressed": st.compressed,
+            "compress_algo": st.compress_algo.map(CompressAlgo::name),
+            "seconds": secs, "mib_per_s": rate,
+        });
+        if args.dedup {
+            summary["cloned"] = st.cloned.into();
+        }
+        println!("{summary}");
     } else {
         let algo_note = match st.compress_algo {
             Some(algo) => format!(", {}", algo.name()),
             None => String::new(),
         };
+        let clone_note = if args.dedup && !args.dry_run {
+            format!(", {} cloned", st.cloned)
+        } else {
+            String::new()
+        };
         println!(
-            "{} {} dirs, {} files, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} workers, {} writers{algo_note})",
+            "{} {} dirs, {} files{clone_note}, {} links ({}) in {secs:.1}s ({rate:.0} MiB/s payload, {} workers, {} writers{algo_note})",
             if args.dry_run {
                 "verified"
             } else {

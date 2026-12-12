@@ -50,6 +50,8 @@
 //! SIGINFO, the same report is available via `SIGUSR1`.
 
 pub(crate) mod decode;
+#[cfg(target_os = "macos")]
+mod dedup;
 mod links;
 pub(crate) mod paths;
 mod pool;
@@ -84,6 +86,8 @@ use writer::Writer;
 pub struct Stats {
     pub dirs: u64,
     pub files: u64,
+    /// Files stored as independent copy-on-write clones.
+    pub cloned: u64,
     pub links: u64,
     pub bytes: u64,
     /// Files were written with transparent compression (`--compress` and a
@@ -159,6 +163,8 @@ pub struct Opts {
     /// Reserve each file's full length (fcntl/posix_fallocate) before the
     /// first write so APFS doesn't grow extents mid-blob.
     pub prealloc: bool,
+    #[cfg(target_os = "macos")]
+    pub dedup: bool,
     /// Enforce MACs and signature/chain policy (default on; `--no-verify`
     /// clears).
     pub verify: bool,
@@ -374,6 +380,12 @@ fn extract_body(
             (window / 8).min(env.root.original_size / 32),
         ))
     });
+    #[cfg(target_os = "macos")]
+    let dedup = if opts.dedup && !opts.dry {
+        dedup::Index::new(&opts.out).map(Arc::new)
+    } else {
+        None
+    };
     let mut workers = Vec::with_capacity(nworkers);
     for _ in 0..nworkers {
         let (pool, fh, segs, ckeys, dtx, root, io_gate) = (
@@ -386,9 +398,15 @@ fn extract_body(
             io_gate.clone(),
         );
         let cache = cache.clone();
+        #[cfg(target_os = "macos")]
+        let dedup = dedup.clone();
         workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
             let mut writer = Writer::new(root, umask, cache.map(decmpfs::Encoder::with_cache));
+            #[cfg(target_os = "macos")]
+            if let Some(index) = dedup {
+                writer.dedup = Some(dedup::Worker::new(index));
+            }
             let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
                 match pool.take_job(batch_buf) {
@@ -538,7 +556,11 @@ fn extract_body(
         });
     }
 
-    let st = sink.into_stats();
+    let st = Stats {
+        #[cfg(target_os = "macos")]
+        cloned: dedup.map_or(0, |index| index.cloned.load(Relaxed)),
+        ..sink.into_stats()
+    };
     if std::env::var_os("XAEA_STATS").is_some() {
         let total = prog.started.elapsed().as_secs_f64();
         eprintln!(

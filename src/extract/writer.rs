@@ -80,6 +80,8 @@ pub(super) struct Writer {
     enc: Option<decmpfs::Encoder>,
     /// Files the volume refused to store compressed (written plain).
     pub(super) refused: u64,
+    #[cfg(target_os = "macos")]
+    pub(super) dedup: Option<super::dedup::Worker>,
 }
 
 impl Writer {
@@ -99,6 +101,8 @@ impl Writer {
             prepared: Vec::with_capacity(48),
             enc,
             refused: 0,
+            #[cfg(target_os = "macos")]
+            dedup: None,
         }
     }
 
@@ -126,9 +130,9 @@ impl Writer {
 
     /// Execute a popped batch of tasks.
     ///
-    /// Pass 1 (pure CPU, *outside* `io_gate`): pre-encode EVERY compressible
-    /// file in the batch into `self.batch_arena` so all cores run compression
-    /// concurrently with zero APFS lock contention.
+    /// Pass 1 (pure CPU, *outside* `io_gate`): pre-encode each compressible
+    /// file without a clone candidate into `self.batch_arena` so all cores
+    /// run compression concurrently with zero APFS lock contention.
     ///
     /// Pass 2 (inside `io_gate`): execute all filesystem syscalls back-to-back.
     pub(super) fn run_batch(
@@ -144,11 +148,24 @@ impl Writer {
         }
         self.prepared.clear();
         self.prepared.reserve(batch.len());
+        #[cfg(target_os = "macos")]
+        if let Some(dedup) = &mut self.dedup {
+            dedup.begin_batch(batch.len());
+        }
 
         // Pass 1: pure-CPU compression OUTSIDE `io_gate`.
         for task in batch {
             if pool.is_aborted() {
                 return Ok(());
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(dedup) = &mut self.dedup
+                && let BatchTask::WriteFile { piece, mode, .. } = task
+                && !piece.bytes().is_empty()
+                && dedup.prepare(self.prepared.len(), piece.bytes(), *mode)
+            {
+                self.prepared.push(None);
+                continue;
             }
             let prep = match task {
                 BatchTask::WriteFile { piece, .. }
@@ -181,8 +198,27 @@ impl Writer {
                     piece,
                     prealloc,
                 } => {
-                    let prep = self.prepared[i];
-                    self.store_file(path, *mode, piece.bytes(), *prealloc, prep)?;
+                    let bytes = piece.bytes();
+                    #[cfg(target_os = "macos")]
+                    if let Some(dedup) = &mut self.dedup {
+                        if dedup.try_clone(i, &self.root, path, bytes) {
+                            continue;
+                        }
+                        // A predicted hit skipped encoding in pass 1.
+                        if self.prepared[i].is_none()
+                            && !bytes.is_empty()
+                            && let Some(enc) = &mut self.enc
+                        {
+                            self.prepared[i] =
+                                Some(enc.prepare_into_arena(bytes, &mut self.batch_arena)?);
+                        }
+                    }
+                    let file = self.store_file(path, *mode, bytes, *prealloc, self.prepared[i])?;
+                    #[cfg(target_os = "macos")]
+                    if let Some(dedup) = &self.dedup {
+                        dedup.remember(i, path, &file);
+                    }
+                    prof::time(C::WClose, || drop(file));
                 }
             }
         }
@@ -435,7 +471,7 @@ impl Writer {
         bytes: &[u8],
         prealloc: u64,
         prepared: Option<ArenaPrepared>,
-    ) -> Result<()> {
+    ) -> Result<File> {
         let will_compress = matches!(
             prepared,
             Some(ArenaPrepared::Inline { .. } | ArenaPrepared::Rsrc { .. })
@@ -474,8 +510,7 @@ impl Writer {
             }
             Self::pwrite_all(&f, bytes, 0)?;
         }
-        prof::time(C::WClose, || drop(f));
-        Ok(())
+        Ok(f)
     }
 }
 
@@ -502,6 +537,124 @@ mod tests {
             },
             None,
         ))
+    }
+
+    #[cfg(target_os = "macos")]
+    mod dedup {
+        use super::*;
+        use crate::decmpfs::CompressAlgo;
+        use crate::extract::dedup::{Index, Worker};
+        use std::fs;
+        use std::os::macos::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        fn task(name: &str, mode: u32, bytes: &[u8]) -> BatchTask {
+            BatchTask::WriteFile {
+                path: Path::new(name).into(),
+                mode,
+                piece: Piece {
+                    buf: SegBuf::from(bytes.to_vec()),
+                    start: 0,
+                    end: bytes.len(),
+                },
+                prealloc: 0,
+            }
+        }
+
+        #[test]
+        fn independent_clones_preserve_mode_and_compression() {
+            for algo in [
+                None,
+                Some(CompressAlgo::Lzbitmap),
+                Some(CompressAlgo::Lzfse),
+                Some(CompressAlgo::Lz4),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                if algo.is_some_and(|a| decmpfs::probe(root, a).is_err()) {
+                    continue;
+                }
+                let pool = test_pool();
+                let index = Arc::new(Index::new(root).unwrap());
+                let writer = || {
+                    let mut w = Writer::new(root.into(), 0o777, algo.map(decmpfs::Encoder::new));
+                    w.dedup = Some(Worker::new(index.clone()));
+                    w
+                };
+                let data = vec![b'x'; 150_000];
+                // Both a same-batch match and a later hit on a different worker.
+                writer()
+                    .run_batch(
+                        &[task("a", 0o644, &data), task("b", 0o644, &data)],
+                        None,
+                        &pool,
+                    )
+                    .unwrap();
+                writer()
+                    .run_batch(
+                        &[
+                            task("c", 0o644, &data),
+                            task("d", 0o444, &data),
+                            task("e", 0o444, &data),
+                        ],
+                        None,
+                        &pool,
+                    )
+                    .unwrap();
+                assert_eq!(index.cloned.load(Relaxed), 3, "{algo:?}");
+                let mut inodes = std::collections::HashSet::new();
+                for name in ["a", "b", "c", "d", "e"] {
+                    let path = root.join(name);
+                    let meta = fs::metadata(&path).unwrap();
+                    assert!(inodes.insert(meta.ino()));
+                    assert_eq!(
+                        meta.mode() & 0o7777,
+                        if matches!(name, "d" | "e") {
+                            0o444
+                        } else {
+                            0o644
+                        }
+                    );
+                    assert_eq!(meta.st_flags() & libc::UF_COMPRESSED != 0, algo.is_some());
+                    assert_eq!(fs::read(path).unwrap(), data);
+                }
+                fs::write(root.join("b"), b"edited").unwrap();
+                assert_eq!(fs::read(root.join("a")).unwrap(), data);
+                assert_eq!(fs::read(root.join("c")).unwrap(), data);
+            }
+        }
+
+        #[test]
+        fn stale_source_falls_back_to_archive_bytes() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let pool = test_pool();
+            let index = Arc::new(Index::new(root).unwrap());
+            let algo = CompressAlgo::Lzbitmap;
+            let mut w = Writer::new(root.into(), 0o777, Some(decmpfs::Encoder::new(algo)));
+            w.dedup = Some(Worker::new(index.clone()));
+            let mut write = |name| {
+                w.run_batch(&[task(name, 0o644, b"original")], None, &pool)
+                    .unwrap();
+            };
+            write("a");
+            fs::write(root.join("a"), b"tampered").unwrap();
+            write("b");
+            fs::rename(root.join("b"), root.join("moved")).unwrap();
+            symlink("a", root.join("b")).unwrap();
+            write("c");
+            assert_eq!(index.cloned.load(Relaxed), 0);
+            for name in ["moved", "c"] {
+                let path = root.join(name);
+                assert_eq!(fs::read(&path).unwrap(), b"original");
+                assert_ne!(
+                    fs::metadata(path).unwrap().st_flags() & libc::UF_COMPRESSED,
+                    0
+                );
+            }
+            assert_eq!(fs::read(root.join("a")).unwrap(), b"tampered");
+        }
     }
 
     #[test]
