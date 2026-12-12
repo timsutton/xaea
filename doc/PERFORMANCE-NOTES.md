@@ -1089,6 +1089,63 @@ adding opt-in speed/size tradeoffs down to **5.40 s** compressed (`--compress-al
    with `--compress-algo=lz4`, and **4.79 → 4.50 s** / **5.98 → 5.71 s** with
    `--no-compress`).
 
+## Experimental ARM64 decoder (2026-12-12)
+
+Run `scripts/arm64-lzma/build.sh` on Apple Silicon to build
+`target/arm64-lzma/xaea`. The script uses Python 3, the native Rust toolchain
+and the system patch utility. It copies the locked lzma-turbo 0.12.2 source
+into a temporary directory, verifies the assembly file's SHA-256, applies
+`scripts/arm64-lzma/decoder.patch`, then builds and tests the experiment.
+The ordinary build and release still use the published crate. The patch
+belongs in the decoder dependency if it proves worthwhile across a wider
+set of ARM CPUs and inputs.
+
+Two changes to the LZMA inner loop paid off on M4:
+
+- Copy matches in 4- or 8-byte words when both length and distance allow.
+  The final word ends exactly at the end of the match and may overlap the
+  previous store. If the source wraps around the dictionary, use the original
+  loop. In an early prototype the last load could reread bytes just overwritten
+  when the wrapped source was slightly ahead of the destination. The Xcode RC
+  checksum caught this on segment 492.
+- Use conditional selects for range normalization while decoding matched
+  literals. The one-byte lookahead fits the existing 20-byte input margin
+  (a matched literal consumes at most nine bit decisions including IsMatch).
+  Applying this to all normalizations made the verified dry run slower.
+
+The differential test compares output, consumption, status and errors to
+the portable decoder using a 4 KiB dictionary, short and near-window match
+distances, limited output slices, truncations and bit flips.
+
+### Xcode 27.3 RC results
+
+Full verification, default LZBITMAP, release builds, fresh APFS directories.
+Each pair used the same xaea revision, changing only the decoder. Order
+alternated AB then BA. Full extraction uses process wall seconds from
+`/usr/bin/time -l`. Dry runs use the CLI's elapsed seconds.
+
+| Machine and baseline | Baseline / patched pairs (s) | Mean before → after | Time saved |
+|---|---|---|---:|
+| M4 Pro, `b6258b1`, dry run | 3.984/3.811, 3.986/3.789 | 3.985 → 3.800 | 4.6% |
+| M4 Pro, `b6258b1`, full | 8.48/8.49, 8.96/8.69 | 8.720 → 8.590 | 1.5% |
+| M4 Max, `8febc5d` (PR #160), full | 6.55/6.43, 6.67/6.44, 6.70/6.51, 6.63/6.57 | 6.638 → 6.488 | 2.3% |
+
+The M4 Pro kept outputs until the end. Its full-extraction timings drifted
+upwards and one pair was effectively tied. The M4 Max removed each tree
+and settled for 2 s between runs. Treat these as small-sample measurements.
+The combined cache and decoder build also verified and extracted Xcode
+27.3 beta 2 on the M4 Max.
+
+Other prototypes tested in the same investigation:
+
+- Giving prepared batches to a separate queue with six filesystem writers
+  took 7.60–8.29 s on M4 Max with 12, 14 or 16 CPU workers, versus
+  6.71–6.77 s for the unified pool (CLI elapsed). Peak RSS fell, but the
+  extra queue hurt throughput.
+- Having lzma-turbo use the final output allocation as the LZMA2 dictionary
+  took 3.96 vs 3.99 s in two M4 Pro dry-run pairs. This would require
+  another dependency API change for less than 1% in the decode-heavy case.
+
 ## Re-measuring
 
 ```sh
