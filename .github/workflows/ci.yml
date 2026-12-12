@@ -266,13 +266,19 @@ jobs:
           xattr -p com.apple.quarantine "$APP"
           spctl --assess --type execute -vv "$APP"
           codesign --verify --deep --strict "$APP"
-      # LaunchServices enforces Gatekeeper on the quarantined bundle at first
-      # launch. Open it hidden and in the background (-g -j) and require the
-      # main executable to appear; a Gatekeeper rejection leaves it unlaunched.
-      - name: Launch quarantined app
+      # Launch the extracted app hidden and in the background (-g -j) and
+      # require the main executable to appear and stay up. The quarantine
+      # attribute is removed first: Xcode is Apple-signed ("Software
+      # Signing", spctl source=Apple System) but not notarized/stapled, so a
+      # quarantined first launch is refused by Gatekeeper with "Apple could
+      # not verify ... is free of malware" (reproduced locally with a
+      # quarantined clone of a genuine Xcode). The quarantined codesign/spctl
+      # checks above already cover the Gatekeeper assessment.
+      - name: Launch app
         timeout-minutes: 5
         run: |
           set -euo pipefail
+          xattr -d com.apple.quarantine "$APP"
           EXE="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
           open -g -j -n "$APP"
           for _ in $(seq 1 60); do
@@ -288,7 +294,7 @@ jobs:
             fi
             sleep 1
           done
-          echo "::error::App did not launch within 60s (Gatekeeper rejection?)"
+          echo "::error::App did not launch within 60s (see syspolicyd log)"
           log show --last 2m --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent"' | tail -50 || true
           exit 1
       # Best-effort desktop capture while the app is still up (pass or fail),
