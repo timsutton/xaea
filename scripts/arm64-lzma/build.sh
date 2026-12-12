@@ -25,6 +25,7 @@ cp -R "$decoder" "$work/decoder"
     cd "$work/decoder"
     asm=src/lzma/decode_opt/lzma_dec_opt_aarch64.S
     echo "932891d784e555796de1ba753698df8fccd9cd2d169e01051ae581db89676b53  $asm" | shasum -a 256 -c -
+    echo "e5220d0886751cc5d203a37008cb60d765f117d55aa9f0b7a2c75cfd26450b4b  src/lzma/decode_opt/mod.rs" | shasum -a 256 -c -
     patch -p1 < "$experiment/decoder.patch"
 )
 cp -R Cargo.toml Cargo.lock assets src tests "$work/"

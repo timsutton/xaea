@@ -67,3 +67,12 @@
 +Lwrap_src:
 @@ -1489,0 +1541 @@
 +.purgem LITM_NORM_LSR
+--- a/src/lzma/decode_opt/mod.rs
++++ b/src/lzma/decode_opt/mod.rs
+@@ -162 +162,5 @@ pub(crate) unsafe fn decode_real(
+-    if ENABLED && !p.force_portable {
++    // The AArch64 matched-literal loop peeks at the next input byte.
++    // On single-symbol calls try_dummy guarantees only the bytes consumed
++    // by the symbol, so use the portable loop without speculative reads.
++    let single_symbol = cfg!(target_arch = "aarch64") && buf_start == buf_limit;
++    if ENABLED && !p.force_portable && !single_symbol {

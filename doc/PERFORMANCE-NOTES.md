@@ -1094,11 +1094,14 @@ adding opt-in speed/size tradeoffs down to **5.40 s** compressed (`--compress-al
 Run `scripts/arm64-lzma/build.sh` on Apple Silicon to build
 `target/arm64-lzma/xaea`. The script uses Python 3, the native Rust toolchain
 and the system patch utility. It copies the locked lzma-turbo 0.12.2 source
-into a temporary directory, verifies the assembly file's SHA-256, applies
+into a temporary directory, checks both source hashes, applies
 `scripts/arm64-lzma/decoder.patch`, then builds and tests the experiment.
-The ordinary build and release still use the published crate. The patch
-belongs in the decoder dependency if it proves worthwhile across a wider
-set of ARM CPUs and inputs.
+The ordinary build and release still use the published crate. The script
+targets Apple Silicon. The dependency selects this loop for any AArch64
+target with the `asm` feature. Its upstream `asm-provenance` job requires
+the shipped loop to match the SDK byte for byte, so an upstream proposal
+would need to preserve that reference loop and separately validate the
+optimized variant.
 
 Two changes to the LZMA inner loop paid off on M4:
 
@@ -1109,15 +1112,21 @@ Two changes to the LZMA inner loop paid off on M4:
   when the wrapped source was slightly ahead of the destination. The Xcode RC
   checksum caught this on segment 492.
 - Use conditional selects for range normalization while decoding matched
-  literals. The one-byte lookahead fits the existing 20-byte input margin
-  (a matched literal consumes at most nine bit decisions including IsMatch).
-  Applying this to all normalizations made the verified dry run slower.
+  literals. A normal call reserves 20 bytes of input beyond the loop limit.
+  A single-symbol call (`buf_start == buf_limit`) can supply only the bytes
+  the symbol consumes. The original experiment's unconditional lookahead
+  crossed a guard page in this case. The corrected patch dispatches those
+  calls to the portable decoder, which reads only when normalization needs
+  a byte. Applying conditional selects to all normalizations was slower.
 
 The differential test compares output, consumption, status and errors to
 the portable decoder using a 4 KiB dictionary, short and near-window match
 distances, limited output slices, truncations and bit flips.
 
 ### Xcode 27.3 RC results
+
+These timings predate the single-symbol fallback. They describe the
+original experiment and should not be used to predict short-input speed.
 
 Full verification, default LZBITMAP, release builds, fresh APFS directories.
 Each pair used the same xaea revision, changing only the decoder. Order
