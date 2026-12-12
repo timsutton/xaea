@@ -37,7 +37,7 @@ env:
   CARGO_TERM_COLOR: always
   # Published binaries are built with the same pinned compiler as CI, so a
   # released asset can be rebuilt bit-for-bit later. Keep in step with ci.yml.
-  RUST_VERSION: 1.100.0
+  RUST_VERSION: 1.100.1
 
 jobs:
   release:

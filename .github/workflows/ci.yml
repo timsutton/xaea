@@ -19,7 +19,7 @@ env:
   # proposes bumps for this value via the regex manager in renovate.json, and
   # tracks the action digests too; review minor bumps against `rust-version`
   # in Cargo.toml before merging.
-  RUST_VERSION: 1.100.0
+  RUST_VERSION: 1.100.1
 
 jobs:
   changes:
