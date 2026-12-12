@@ -196,6 +196,64 @@ jobs:
           key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
       - run: cargo test --release --locked -- --ignored --nocapture fixture
 
+  # Full extraction of the real fixture on macOS, then Apple's own judgement of
+  # the output: deep/strict codesign verification plus a Gatekeeper (spctl)
+  # assessment. Only on pushes to main (merges): it moves ~14 GiB through the
+  # runner. The oracle tree comparison lives in fidelity.yml.
+  extract-validate:
+    needs: changes
+    name: Extract + codesign/spctl (macos)
+    if: github.event_name == 'push' && needs.changes.outputs.markdown_only == 'false'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
+      AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
+          key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
+      - name: Download fixture
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          AEA_FIXTURE_URL: ${{ secrets.AEA_FIXTURE_URL }}
+        run: |
+          mkdir -p fixtures
+          curl --fail --location --silent --show-error --retry 3 \
+            --output "$AEA_FIXTURE" "$AEA_FIXTURE_URL"
+      - name: Check fixture hash
+        run: echo "$AEA_FIXTURE_SHA256  $AEA_FIXTURE" | shasum -a 256 --check
+      - name: Save fixture cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
+          key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
+      - run: cargo build --release --locked
+      - name: Extract (full verification, default compression)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          ./target/release/xaea extract "$AEA_FIXTURE" "$RUNNER_TEMP/out"
+          # The fixture is no longer needed; free space before validation.
+          rm -f "$AEA_FIXTURE"
+      - name: Deep codesign verification
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/out" -maxdepth 2 -name '*.app' | head -1)
+          [[ -n "$APP" ]] || { echo "::error::No .app in extracted tree"; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+      - name: Gatekeeper assessment (spctl)
+        run: spctl --assess --type execute --verbose=4 "$APP"
+
   # cargo audit deferred to a follow-up PR: decide policy for the two
   # verify-only-inapplicable timing advisories (rsa RUSTSEC-2023-0071,
   # crypto-bigint RUSTSEC-2026-0387) — see git history on this branch for
