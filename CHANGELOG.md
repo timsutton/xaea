@@ -11,6 +11,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
   backend in favor of the `lzma-turbo` default (~39% faster on Apple
   Silicon).
 
+### Security
+
+* Header and segment MAC verification now compares computed and stored
+  HMAC-SHA256 values in constant time, per CommonHMAC.h's
+  `timingsafe_bcmp` contract; SHA-256 checksum comparisons (non-secret
+  values) are unchanged.
+
 ## 0.3.0 - 2026-12-09
 
 ### Added
