@@ -365,6 +365,15 @@ fn extract_body(
     // so workers NEVER block on `dtx.send`).
     let (dtx, drx) = channel::<Result<(usize, SegBuf)>>();
     let decoder = opts.decoder;
+    // Bound the compression cache by both archive size and read-ahead so
+    // small archives and memory-constrained runs keep a small working set.
+    let cache = compress_algo.map(|algo| {
+        let window = (readahead as u64).saturating_mul(u64::from(env.root.segment_size));
+        Arc::new(decmpfs::ChunkCache::new(
+            algo,
+            (window / 8).min(env.root.original_size / 32),
+        ))
+    });
     let mut workers = Vec::with_capacity(nworkers);
     for _ in 0..nworkers {
         let (pool, fh, segs, ckeys, dtx, root, io_gate) = (
@@ -376,9 +385,10 @@ fn extract_body(
             opts.out.clone(),
             io_gate.clone(),
         );
+        let cache = cache.clone();
         workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
-            let mut writer = Writer::new(root, umask, compress_algo);
+            let mut writer = Writer::new(root, umask, cache.map(decmpfs::Encoder::with_cache));
             let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
                 match pool.take_job(batch_buf) {

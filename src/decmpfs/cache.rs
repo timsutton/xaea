@@ -1,0 +1,208 @@
+//! Reuse compressed 64 KiB chunks across files. A sampled fingerprint only
+//! selects a candidate. Always decode and compare every byte before reuse.
+
+use super::{CHUNK, CompressAlgo, decode_buf};
+use std::sync::Mutex;
+
+const CAPACITY: usize = 1 << 20;
+const SLOTS: usize = 512;
+
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    key: u64,
+    start: u64,
+    len: usize,
+}
+
+#[derive(Default)]
+struct Shard {
+    index: Vec<Entry>,
+    bytes: Vec<u8>,
+    // Absolute byte position, including padding skipped at wraparound.
+    cursor: u64,
+}
+
+impl Shard {
+    fn lookup(&self, key: u64) -> Option<&[u8]> {
+        let entry = self.index.get(key as usize % SLOTS)?;
+        // The first byte is the first to be overwritten. Each entry is
+        // contiguous, so this one check covers partial overwrites too.
+        if entry.key != key || entry.len == 0 || self.cursor - entry.start > CAPACITY as u64 {
+            return None;
+        }
+        let off = entry.start as usize % CAPACITY;
+        Some(&self.bytes[off..off + entry.len])
+    }
+
+    fn insert(&mut self, key: u64, data: &[u8]) {
+        if self.index.is_empty() {
+            self.index.resize(SLOTS, Entry::default());
+            self.bytes = vec![0; CAPACITY];
+        }
+        let mut off = self.cursor as usize % CAPACITY;
+        if off + data.len() > CAPACITY {
+            self.cursor += (CAPACITY - off) as u64;
+            off = 0;
+        }
+        self.bytes[off..off + data.len()].copy_from_slice(data);
+        self.index[key as usize % SLOTS] = Entry {
+            key,
+            start: self.cursor,
+            len: data.len(),
+        };
+        self.cursor += data.len() as u64;
+    }
+}
+
+/// One per extraction, shared by encoders using the same compression format.
+/// Shards allocate their storage only on first insertion.
+pub struct ChunkCache {
+    pub(super) algo: CompressAlgo,
+    shards: Vec<Mutex<Shard>>,
+}
+
+impl ChunkCache {
+    pub fn new(algo: CompressAlgo, budget: u64) -> Self {
+        // LZ4 is already cheap enough that decoding hits and copying misses
+        // would consume much of the saving.
+        let count = if algo == CompressAlgo::Lz4 {
+            0
+        } else {
+            (budget / CAPACITY as u64).min(256) as usize
+        };
+        Self {
+            algo,
+            shards: (0..count).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    pub(super) fn candidate(&self, src: &[u8]) -> Option<Candidate<'_>> {
+        if src.len() < 4096 || self.shards.is_empty() {
+            return None;
+        }
+        let mut key = src.len() as u64;
+        for i in 0..16 {
+            let off = (src.len() - 8) * i / 15;
+            let word = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+            key = (key ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        // Use separate bits for the shard and its direct-mapped index.
+        let shard = &self.shards[(key >> 32) as usize % self.shards.len()];
+        Some(Candidate {
+            shard,
+            key: key.rotate_left(16),
+            algo: self.algo,
+        })
+    }
+}
+
+pub(super) struct Candidate<'a> {
+    shard: &'a Mutex<Shard>,
+    key: u64,
+    algo: CompressAlgo,
+}
+
+impl Candidate<'_> {
+    pub(super) fn reuse(&self, src: &[u8], out: &mut Vec<u8>) -> bool {
+        let start = out.len();
+        {
+            let shard = self.shard.lock().unwrap();
+            let Some(data) = shard.lookup(self.key) else {
+                return false;
+            };
+            out.extend_from_slice(data);
+        }
+        // One extra byte distinguishes a longer stream with a matching prefix
+        // from an exact fit even when the decoder truncates to its output size.
+        let mut decoded = [0; CHUNK + 1];
+        if decode_buf(self.algo, &mut decoded, &out[start..]) == src.len()
+            && &decoded[..src.len()] == src
+        {
+            return true;
+        }
+        out.truncate(start);
+        false
+    }
+
+    pub(super) fn remember(&self, src_len: usize, encoded: &[u8]) {
+        // Favor chunks that save the most encoding work per cache byte.
+        if encoded.len() * 9 <= src_len * 4 {
+            self.shard.lock().unwrap().insert(self.key, encoded);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_invalidates_partial_overwrites_and_skips_padding() {
+        let mut shard = Shard::default();
+        shard.insert(0, &[1; 8]);
+        shard.insert(1, &[2; 32]);
+        shard.insert(2, &vec![3; CAPACITY - 44]);
+        // Four bytes left. Wrapping a five-byte entry corrupts only the
+        // first five bytes of key 0. Key 1 is still entirely resident.
+        shard.insert(3, &[4; 5]);
+        assert_eq!(shard.lookup(0), None);
+        assert_eq!(shard.lookup(1), Some([2; 32].as_slice()));
+        assert_eq!(shard.lookup(3), Some([4; 5].as_slice()));
+        shard.insert(4, &[5; 3]);
+        assert!(shard.lookup(1).is_some());
+        shard.insert(5, &[6]);
+        assert!(shard.lookup(1).is_none());
+        shard.insert(3 + SLOTS as u64, &[7]);
+        assert!(shard.lookup(3).is_none());
+    }
+
+    #[test]
+    fn budget_and_codec_limit_storage() {
+        let cache = |algo, budget| ChunkCache::new(algo, budget).shards.len();
+        assert_eq!(cache(CompressAlgo::Lz4, u64::MAX), 0);
+        assert_eq!(cache(CompressAlgo::Lzfse, CAPACITY as u64 - 1), 0);
+        assert_eq!(cache(CompressAlgo::Lzbitmap, 8 << 20), 8);
+        assert_eq!(cache(CompressAlgo::Lzbitmap, u64::MAX), 256);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fingerprint_collision_cannot_substitute_content() {
+        use super::super::Encoder;
+        use std::sync::Arc;
+
+        for algo in [CompressAlgo::Lzbitmap, CompressAlgo::Lzfse] {
+            let cache = Arc::new(ChunkCache::new(algo, CAPACITY as u64));
+            let mut encoder = Encoder::with_cache(cache.clone());
+            let mut data = vec![b'a'; CHUNK];
+            encoder.begin(CHUNK as u64);
+            assert!(encoder.push(&data).unwrap());
+
+            let mut out = vec![42];
+            let candidate = cache.candidate(&data).unwrap();
+            assert!(candidate.reuse(&data, &mut out));
+            assert_eq!(&out[1..], &encoder.rsrc[8..]);
+            // A shorter input with an identical prefix must also miss.
+            let saved = out.clone();
+            assert!(!candidate.reuse(&data[..CHUNK - 1], &mut out));
+            data[25] = b'b'; // outside all sampled words
+            let collision = cache.candidate(&data).unwrap();
+            assert_eq!(candidate.key, collision.key);
+            assert!(!collision.reuse(&data, &mut out));
+            assert_eq!(out, saved);
+
+            // A second worker mixes a hit, a collision and a partial chunk.
+            let mut cached = Encoder::with_cache(cache);
+            let mut plain = Encoder::new(algo);
+            let mut input = vec![b'a'; CHUNK];
+            input.extend_from_slice(&data);
+            input.extend_from_slice(&data[..8192]);
+            for enc in [&mut cached, &mut plain] {
+                enc.begin(input.len() as u64);
+                assert!(enc.push(&input[..13]).unwrap());
+                assert!(enc.push(&input[13..]).unwrap());
+            }
+            assert_eq!(cached.rsrc, plain.rsrc);
+        }
+    }
+}

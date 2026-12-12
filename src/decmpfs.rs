@@ -40,13 +40,16 @@
 //! * a file whose fork would not save at least one 4 KiB block stays a plain
 //!   file (mostly `.pkg`, `.car` and PNG payloads).
 
+mod cache;
 use crate::prof::{self, C};
 use anyhow::{Context, Result, bail, ensure};
+pub use cache::ChunkCache;
 use std::fs::File;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Uncompressed bytes per chunk (the decmpfs chunk size).
 pub const CHUNK: usize = 64 * 1024;
@@ -357,6 +360,7 @@ pub enum ArenaPrepared {
 /// `spill` part-way). Holds one file's compressed bytes in memory, which
 /// for an Xcode tree is at most a few tens of MiB.
 pub struct Encoder {
+    cache: Option<Arc<ChunkCache>>,
     algo: CompressAlgo,
     scratch: Vec<u8>,
     /// Bytes of the current chunk not yet encoded (only when a chunk spans
@@ -377,9 +381,16 @@ impl Default for Encoder {
 }
 
 impl Encoder {
+    pub fn with_cache(cache: Arc<ChunkCache>) -> Self {
+        let mut encoder = Self::new(cache.algo);
+        encoder.cache = Some(cache);
+        encoder
+    }
+
     pub fn new(algo: CompressAlgo) -> Self {
         Encoder {
             algo,
+            cache: None,
             scratch: vec![0u8; scratch_size(algo).max(1)],
             stage: Vec::with_capacity(CHUNK),
             rsrc: Vec::new(),
@@ -451,6 +462,14 @@ impl Encoder {
         let i = self.next_chunk;
         let start = self.rsrc.len();
         self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(start as u32).to_le_bytes());
+        let candidate = self.cache.as_ref().and_then(|cache| cache.candidate(src));
+        if candidate
+            .as_ref()
+            .is_some_and(|c| c.reuse(src, &mut self.rsrc))
+        {
+            self.next_chunk += 1;
+            return;
+        }
         // Only an encoding shorter than the input is worth keeping, so
         // offer exactly `src.len()` bytes of room: libcompression returns 0
         // when the stream doesn't fit, and the raw form (1 + len) wins.
@@ -477,6 +496,9 @@ impl Encoder {
             assert!(n <= src.len(), "decmpfs encoder overran output buffer");
             // SAFETY: `encode_raw` initialized `n` bytes starting at `start`.
             unsafe { self.rsrc.set_len(start + n) };
+            if let Some(c) = candidate {
+                c.remember(src.len(), &self.rsrc[start..]);
+            }
         }
         self.next_chunk += 1;
     }
