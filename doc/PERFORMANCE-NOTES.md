@@ -1089,6 +1089,39 @@ adding opt-in speed/size tradeoffs down to **5.40 s** compressed (`--compress-al
    with `--compress-algo=lz4`, and **4.79 → 4.50 s** / **5.98 → 5.71 s** with
    `--no-compress`).
 
+## Selecting LZ4 or LZBITMAP per file
+
+On Xcode 27.3 RC, 112,133 of 126,208 files occupied the same number of
+APFS blocks in separate LZ4 and LZBITMAP extractions. Of those, 67,772
+were at most 4 KiB. Using LZ4 only up to 8 KiB saved little CPU time.
+Larger text files offered more encoding work per file and relatively
+little extra space compared with switching the entire tree to LZ4.
+
+`--compress-algo mixed` uses LZ4 for single-piece files up to 4 KiB and
+for larger single-piece files when at least 95% of the first 4 KiB is
+printable ASCII, tab, CR or LF. All other files, including files that
+span segments, use LZBITMAP with the normal chunk cache. Each file goes
+through only one encoder. The kernel and output volume must support both
+formats. As with explicit LZ4, older systems may be unable to read the
+result if the compressed representation is preserved during transfer.
+
+Release build based on `9473586`, full verification, warm input, fresh
+native APFS output trees and at least 4 s between runs. Both modes ran
+from the same binary. Times are CLI seconds excluding process startup.
+
+| Machine | LZBITMAP (s) | Mixed (s) | Mean time saved |
+|---|---:|---:|---:|
+| M4 Max | 6.495, 6.696 | 6.373, 6.439 | 2.9% |
+| M4 Pro | 8.242, 8.259 | 8.049, 7.907 | 3.3% |
+
+Mixed went first on M4 Max and second on M4 Pro, with order reversed in
+the second pair. These are small samples. Background activity on M4 Pro
+overlapped the first baseline. On both machines `du -sk` went from
+4,047,008 to 4,087,956 KiB (+40 MiB, 1.0%). On M4 Pro the two trees
+matched for file bytes, names, modes and symlink targets, and the mixed
+tree passed `codesign --verify --deep --strict`. Filesystem compression
+metadata can differ. Other archives may have different tradeoffs.
+
 ## Reusing compressed chunks across files
 
 The Xcode 27.3 RC repeats about 1.68 GB of 64 KiB chunks (including short

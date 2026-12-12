@@ -247,7 +247,7 @@ fn synthetic_extract_fidelity_compressed() {
 #[test]
 fn synthetic_extract_compress_algos() {
     use std::os::macos::fs::MetadataExt;
-    for algo in ["lzbitmap", "lzfse", "lz4"] {
+    for algo in ["lzbitmap", "lzfse", "lz4", "mixed"] {
         let (dir, out, stats) =
             extract_fidelity(&format!("algo-{algo}"), &["--compress-algo", algo]);
         if stats["compressed"] != true {
@@ -261,7 +261,7 @@ fn synthetic_extract_compress_algos() {
             .expect("compress_algo string");
         eprintln!("--compress-algo {algo} -> resolved {used}");
         assert!(
-            used == algo || (algo == "lz4" && used == "lzbitmap"),
+            used == algo || (matches!(algo, "lz4" | "mixed") && used == "lzbitmap"),
             "unexpected compress_algo {used} for --compress-algo {algo}"
         );
         let compressed = |p: &str| {

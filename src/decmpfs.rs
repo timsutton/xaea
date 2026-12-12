@@ -19,6 +19,8 @@
 //!   `AppleFSCompression` (rejected on macOS 15 and 26.7.2, decoded natively on
 //!   macOS 27.2.1+); probe-gated at runtime with fallback to `lzbitmap` on older
 //!   kernels;
+//! * **`mixed`** chooses LZ4 for small or text-like single-piece files and
+//!   cached LZBITMAP for everything else, including streamed files.
 //! * **`lzfse`** (types **11 / 12**, macOS 10.11+): ~7% smaller on disk than
 //!   `lzbitmap` at ~0.5× encoding speed, and supported on older macOS.
 //!
@@ -79,6 +81,8 @@ pub enum CompressAlgo {
     Lzbitmap,
     /// ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
     Lz4,
+    /// LZ4 for small files and likely text, LZBITMAP otherwise (macOS 27+, falls back to LZBITMAP)
+    Mixed,
     /// ~7% less disk space than lzbitmap at slower extraction speed
     Lzfse,
 }
@@ -87,6 +91,7 @@ impl CompressAlgo {
     pub fn name(self) -> &'static str {
         match self {
             CompressAlgo::Lzbitmap => "lzbitmap",
+            CompressAlgo::Mixed => "mixed",
             CompressAlgo::Lz4 => "lz4",
             CompressAlgo::Lzfse => "lzfse",
         }
@@ -95,7 +100,7 @@ impl CompressAlgo {
     #[cfg(target_os = "macos")]
     fn alg_id(self) -> i32 {
         match self {
-            CompressAlgo::Lzbitmap => ffi::LZBITMAP,
+            CompressAlgo::Lzbitmap | CompressAlgo::Mixed => ffi::LZBITMAP,
             CompressAlgo::Lz4 => ffi::LZ4,
             CompressAlgo::Lzfse => ffi::LZFSE,
         }
@@ -103,7 +108,7 @@ impl CompressAlgo {
 
     fn type_inline(self) -> u32 {
         match self {
-            CompressAlgo::Lzbitmap => TYPE_LZBITMAP_INLINE,
+            CompressAlgo::Lzbitmap | CompressAlgo::Mixed => TYPE_LZBITMAP_INLINE,
             CompressAlgo::Lz4 => TYPE_LZ4_INLINE,
             CompressAlgo::Lzfse => TYPE_LZFSE_INLINE,
         }
@@ -111,7 +116,7 @@ impl CompressAlgo {
 
     fn type_rsrc(self) -> u32 {
         match self {
-            CompressAlgo::Lzbitmap => TYPE_LZBITMAP_RSRC,
+            CompressAlgo::Lzbitmap | CompressAlgo::Mixed => TYPE_LZBITMAP_RSRC,
             CompressAlgo::Lz4 => TYPE_LZ4_RSRC,
             CompressAlgo::Lzfse => TYPE_LZFSE_RSRC,
         }
@@ -120,7 +125,7 @@ impl CompressAlgo {
     fn min_os_hint(self) -> &'static str {
         match self {
             CompressAlgo::Lzbitmap => "macOS 12 or later",
-            CompressAlgo::Lz4 => "kernel support for decmpfs types 15/16",
+            CompressAlgo::Lz4 | CompressAlgo::Mixed => "kernel support for decmpfs types 15/16",
             CompressAlgo::Lzfse => "macOS 10.11 or later",
         }
     }
@@ -356,6 +361,7 @@ pub enum ArenaPrepared {
         off: usize,
         len: usize,
         orig_size: u64,
+        codec: CompressAlgo,
     },
     /// Compression didn't pay; write original bytes plainly.
     Plain,
@@ -366,6 +372,9 @@ pub enum ArenaPrepared {
 /// `spill` part-way). Holds one file's compressed bytes in memory, which
 /// for an Xcode tree is at most a few tens of MiB.
 pub struct Encoder {
+    // Mixed uses the normal LZBITMAP cache and streaming path. Keep the
+    // fast encoder separate so a batch can contain files of both types.
+    fast: Option<Box<Encoder>>,
     cache: Option<Arc<ChunkCache>>,
     algo: CompressAlgo,
     scratch: Vec<u8>,
@@ -400,6 +409,7 @@ impl Encoder {
 
     pub fn new(algo: CompressAlgo) -> Self {
         Encoder {
+            fast: (algo == CompressAlgo::Mixed).then(|| Box::new(Self::new(CompressAlgo::Lz4))),
             algo,
             cache: None,
             scratch: vec![0u8; scratch_size(algo).max(1)],
@@ -523,6 +533,21 @@ impl Encoder {
         data: &[u8],
         arena: &mut Vec<u8>,
     ) -> Result<ArenaPrepared> {
+        if let Some(fast) = &mut self.fast {
+            // Allow tabs, newlines and carriage returns. Tolerate some
+            // non-ASCII bytes in comments. Compression still has to save a block.
+            let sample = &data[..data.len().min(4096)];
+            if data.len() <= 4096
+                || sample
+                    .iter()
+                    .filter(|&&b| matches!(b, 32..=126 | 9 | 10 | 13))
+                    .count()
+                    * 20
+                    >= sample.len() * 19
+            {
+                return fast.prepare_into_arena(data, arena);
+            }
+        }
         let size = data.len() as u64;
         if size <= BLOCK {
             // APFS embeds xattrs <= 128 B in the B-tree (st_blocks = 0);
@@ -612,6 +637,7 @@ impl Encoder {
             off,
             len: end,
             orig_size: size,
+            codec: self.algo,
         })
     }
 
@@ -645,11 +671,12 @@ impl Encoder {
                 off,
                 len,
                 orig_size,
+                codec,
             } => {
                 let rsrc = &arena[off..off + len];
                 let mut header = [0u8; HEADER_LEN];
                 header[..4].copy_from_slice(b"fpmc");
-                header[4..8].copy_from_slice(&self.algo.type_rsrc().to_le_bytes());
+                header[4..8].copy_from_slice(&codec.type_rsrc().to_le_bytes());
                 header[8..].copy_from_slice(&orig_size.to_le_bytes());
                 let stored = prof::time(C::WStore, || {
                     fsetxattr(f, c"com.apple.ResourceFork", rsrc, fresh).is_ok()
@@ -781,6 +808,10 @@ impl Encoder {
 pub fn probe(dir: &Path, algo: CompressAlgo) -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("transparent compression is only available on macOS");
+    }
+    if algo == CompressAlgo::Mixed {
+        probe(dir, CompressAlgo::Lzbitmap)?;
+        return probe(dir, CompressAlgo::Lz4);
     }
     // Compressible, two chunks long for the resource-fork test, and a 5 KiB
     // prefix (> 4 KiB block, < 3802 B compressed) that actually exercises
@@ -953,12 +984,45 @@ mod tests {
     }
 
     #[test]
+    fn mixed_batch_retains_the_codec_of_each_fork() {
+        if probe(&std::env::temp_dir(), CompressAlgo::Mixed).is_err() {
+            return;
+        }
+        let mut enc = Encoder::new(CompressAlgo::Mixed);
+        let mut arena = Vec::new();
+        let ascii = vec![b'a'; CHUNK * 2];
+        let binary = vec![0; CHUNK * 2];
+        let fast = enc.prepare_into_arena(&ascii, &mut arena).unwrap();
+        let dense = enc.prepare_into_arena(&binary, &mut arena).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, prep, data, expected_type) in [
+            ("text", fast, ascii, TYPE_LZ4_RSRC),
+            ("binary", dense, binary, TYPE_LZBITMAP_RSRC),
+        ] {
+            let ArenaPrepared::Rsrc { codec, .. } = prep else {
+                panic!("expected a resource fork for {name}");
+            };
+            assert_eq!(codec.type_rsrc(), expected_type);
+            let path = dir.path().join(name);
+            let file = File::create(&path).unwrap();
+            assert_eq!(
+                enc.store_arena(&file, prep, &arena, &data, None, true)
+                    .unwrap(),
+                Outcome::Compressed
+            );
+            drop(file);
+            assert_eq!(std::fs::read(path).unwrap(), data);
+        }
+    }
+
+    #[test]
     fn arena_prepare_and_store_round_trip() {
         let d = tmpdir("arena");
         for algo in [
             CompressAlgo::Lzbitmap,
             CompressAlgo::Lzfse,
             CompressAlgo::Lz4,
+            CompressAlgo::Mixed,
         ] {
             if let Err(e) = probe(&std::env::temp_dir(), algo) {
                 eprintln!("skipping {}: {e:#}", algo.name());
@@ -968,7 +1032,7 @@ mod tests {
             let mut arena = Vec::new();
             // LZ4's bv41 block framing pushes 160B/400B/1KiB repetitive inputs slightly over
             // the 112-byte B-tree-embedded budget, so only LZBITMAP and LZFSE inline them.
-            let rep_expect = if algo == CompressAlgo::Lz4 {
+            let rep_expect = if matches!(algo, CompressAlgo::Lz4 | CompressAlgo::Mixed) {
                 Outcome::Plain
             } else {
                 Outcome::Compressed

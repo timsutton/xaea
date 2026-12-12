@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+* On macOS, `extract --compress-algo mixed` uses LZ4 for small files and
+  likely text and LZBITMAP for the rest. It falls back to LZBITMAP on
+  systems without LZ4 filesystem compression.
 * On macOS, the new opt-in `extract --dedup` stores duplicate files as
   independently editable APFS clones and may slow extraction. In one Xcode
   27.3 RC extraction with the default `lzbitmap` compression, it saved 413 MiB

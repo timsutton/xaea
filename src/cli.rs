@@ -128,6 +128,7 @@ APFS compression algorithm (implies --compress; macOS only; default: lzbitmap)
 Possible values:
 - lzbitmap: Default; matches Apple's extractor
 - lz4:      ~15-20% faster extraction at ~20% more disk space than lzbitmap (still ~54% smaller than --no-compress); macOS 27+, falls back to lzbitmap if unsupported
+- mixed:    LZ4 for small files and likely text, LZBITMAP otherwise. Requires macOS 27+ for LZ4 and falls back to LZBITMAP when unsupported.
 - lzfse:    ~7% less disk space than lzbitmap at slower extraction speed"
     )]
     pub compress_algo: Option<CompressAlgo>,
