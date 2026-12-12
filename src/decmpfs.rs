@@ -159,6 +159,7 @@ mod ffi {
             scratch: *mut core::ffi::c_void,
             algorithm: i32,
         ) -> usize;
+        pub fn compression_decode_scratch_buffer_size(algorithm: i32) -> usize;
     }
 }
 
@@ -191,16 +192,18 @@ unsafe fn encode_raw(
 }
 
 #[cfg(target_os = "macos")]
-fn decode_buf(algo: CompressAlgo, dst: &mut [u8], src: &[u8]) -> usize {
-    // SAFETY: both pointers are valid for the lengths passed; a null scratch
-    // makes libcompression allocate its own.
+fn decode_buf(algo: CompressAlgo, dst: &mut [u8], src: &[u8], scratch: &mut [u8]) -> usize {
+    // SAFETY: `dst`, `src`, and `scratch` are valid for their lengths, and
+    // `scratch` is sized for at least `compression_decode_scratch_buffer_size`.
+    // Per <compression.h>, scratch space may be reused across serial encode
+    // and decode calls.
     unsafe {
         ffi::compression_decode_buffer(
             dst.as_mut_ptr(),
             dst.len(),
             src.as_ptr(),
             src.len(),
-            std::ptr::null_mut(),
+            scratch.as_mut_ptr().cast(),
             algo.alg_id(),
         )
     }
@@ -209,7 +212,10 @@ fn decode_buf(algo: CompressAlgo, dst: &mut [u8], src: &[u8]) -> usize {
 #[cfg(target_os = "macos")]
 fn scratch_size(algo: CompressAlgo) -> usize {
     // SAFETY: no preconditions.
-    unsafe { ffi::compression_encode_scratch_buffer_size(algo.alg_id()) }
+    let enc = unsafe { ffi::compression_encode_scratch_buffer_size(algo.alg_id()) };
+    // SAFETY: no preconditions.
+    let dec = unsafe { ffi::compression_decode_scratch_buffer_size(algo.alg_id()) };
+    enc.max(dec)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -217,7 +223,7 @@ unsafe fn encode_raw(_: CompressAlgo, _: *mut u8, _: usize, _: &[u8], _: &mut [u
     0
 }
 #[cfg(not(target_os = "macos"))]
-fn decode_buf(_: CompressAlgo, _: &mut [u8], _: &[u8]) -> usize {
+fn decode_buf(_: CompressAlgo, _: &mut [u8], _: &[u8], _: &mut [u8]) -> usize {
     0
 }
 #[cfg(not(target_os = "macos"))]
@@ -363,6 +369,9 @@ pub struct Encoder {
     cache: Option<Arc<ChunkCache>>,
     algo: CompressAlgo,
     scratch: Vec<u8>,
+    /// Reusable decode buffer for verifying cache hits and spilling chunks
+    /// (allocated lazily to `CHUNK + 1` on first decode).
+    decode_buf: Vec<u8>,
     /// Bytes of the current chunk not yet encoded (only when a chunk spans
     /// two pushes).
     stage: Vec<u8>,
@@ -392,6 +401,7 @@ impl Encoder {
             algo,
             cache: None,
             scratch: vec![0u8; scratch_size(algo).max(1)],
+            decode_buf: Vec::new(),
             stage: Vec::with_capacity(CHUNK),
             rsrc: Vec::new(),
             nchunks: 0,
@@ -465,7 +475,7 @@ impl Encoder {
         let candidate = self.cache.as_ref().and_then(|cache| cache.candidate(src));
         if candidate
             .as_ref()
-            .is_some_and(|c| c.reuse(src, &mut self.rsrc))
+            .is_some_and(|c| c.reuse(src, &mut self.rsrc, &mut self.decode_buf, &mut self.scratch))
         {
             self.next_chunk += 1;
             return;
@@ -715,7 +725,9 @@ impl Encoder {
     /// Write everything fed so far as plain bytes at offset 0 (decoding the
     /// encoded chunks back), for a file that is going to stay uncompressed.
     pub fn spill(&mut self, f: &File) -> Result<()> {
-        let mut buf = vec![0u8; CHUNK];
+        if self.decode_buf.len() < CHUNK {
+            self.decode_buf.resize(CHUNK + 1, 0);
+        }
         let table = (self.nchunks + 1) * 4;
         for i in 0..self.next_chunk {
             let start = self.table_entry(i);
@@ -730,9 +742,14 @@ impl Encoder {
             let plain: &[u8] = if enc.first() == Some(&RAW_MARK) {
                 &enc[1..]
             } else {
-                let n = decode_buf(self.algo, &mut buf[..want], enc);
+                let n = decode_buf(
+                    self.algo,
+                    &mut self.decode_buf[..want],
+                    enc,
+                    &mut self.scratch,
+                );
                 ensure!(n == want, "decmpfs round trip failed in chunk {i}");
-                &buf[..want]
+                &self.decode_buf[..want]
             };
             ensure!(plain.len() == want, "chunk {i} has the wrong length");
             f.write_all_at(plain, (i * CHUNK) as u64)
