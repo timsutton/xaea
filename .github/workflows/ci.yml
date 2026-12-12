@@ -284,7 +284,6 @@ jobs:
                 exit 1
               fi
               lsappinfo list | grep -F "$APP" || true
-              pkill -f "$EXE" || true
               exit 0
             fi
             sleep 1
@@ -292,6 +291,21 @@ jobs:
           echo "::error::App did not launch within 60s (Gatekeeper rejection?)"
           log show --last 2m --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent"' | tail -50 || true
           exit 1
+      # Best-effort desktop capture while the app is still up (pass or fail),
+      # then quit it. Needs a GUI session; never fails the job.
+      - name: Screenshot desktop
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          screencapture -x "$RUNNER_TEMP/shots/desktop.png" || echo "screencapture failed"
+          pkill -f "$APP/Contents/MacOS" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: launch-screenshot
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 14
 
   # cargo audit deferred to a follow-up PR: decide policy for the two
   # verify-only-inapplicable timing advisories (rsa RUSTSEC-2023-0071,
