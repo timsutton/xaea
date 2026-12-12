@@ -244,15 +244,16 @@ jobs:
           ./target/release/xaea extract "$AEA_FIXTURE" "$RUNNER_TEMP/out"
           # The fixture is no longer needed; free space before validation.
           rm -f "$AEA_FIXTURE"
-      - name: Deep codesign verification
+      # Deep/strict seal and Designated Requirement check, plus an explicit
+      # requirement that the bundle is signed by Apple (-R adds to, rather
+      # than replaces, the other checks).
+      - name: Deep codesign verification (signed by Apple)
         run: |
           set -euo pipefail
           APP=$(find "$RUNNER_TEMP/out" -maxdepth 2 -name '*.app' | head -1)
           [[ -n "$APP" ]] || { echo "::error::No .app in extracted tree"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
-          codesign --verify --deep --strict --verbose=2 "$APP"
-      - name: Designated requirement (signed by Apple)
-        run: codesign --verify --deep --strict -R='anchor apple' "$APP"
+          codesign --verify --deep --strict --verbose=2 -R='anchor apple' "$APP"
       - name: Gatekeeper assessment (spctl)
         run: spctl --assess --type execute -vv "$APP"
       # Mimic a downloaded app by tagging the bundle with a quarantine
