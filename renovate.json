@@ -45,6 +45,12 @@
       "description": "Automerge patch and digest bumps once CI is green",
       "matchUpdateTypes": ["patch", "digest"],
       "automerge": true
+    },
+    {
+      "description": "Do not automerge lzma-turbo while patched via [patch.crates-io]",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["lzma-turbo"],
+      "automerge": false
     }
   ],
   "vulnerabilityAlerts": {

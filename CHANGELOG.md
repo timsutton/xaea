@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+* On little-endian ARM64 (Apple Silicon and Linux aarch64), LZMA decoding now
+  uses an optimized `lzma-turbo` fork (`timsutton/lzma-turbo`) with 4/8-byte
+  match copies and branchless matched-literal normalization (~5% faster
+  `extract --dry-run` and ~2% faster full Xcode extraction on M4 Pro).
 * On macOS, `extract` reuses compressed data for repeated chunks in AEA
   archives with `lzbitmap` and `lzfse`. This saves encoding work at the cost
   of up to 256 MiB of cached data.
