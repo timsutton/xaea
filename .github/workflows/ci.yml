@@ -196,6 +196,117 @@ jobs:
           key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
       - run: cargo test --release --locked -- --ignored --nocapture fixture
 
+  # Full extraction of the real fixture on macOS, then Apple's own judgement of
+  # the output: deep/strict codesign verification plus a Gatekeeper (spctl)
+  # assessment. Only on pushes to main (merges): it moves ~14 GiB through the
+  # runner. The oracle tree comparison lives in fidelity.yml.
+  extract-validate:
+    needs: changes
+    name: Extract + codesign/spctl (macos)
+    if: github.event_name == 'push' && needs.changes.outputs.markdown_only == 'false'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
+      AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
+          key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
+      - name: Download fixture
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          AEA_FIXTURE_URL: ${{ secrets.AEA_FIXTURE_URL }}
+        run: |
+          mkdir -p fixtures
+          curl --fail --location --silent --show-error --retry 3 \
+            --output "$AEA_FIXTURE" "$AEA_FIXTURE_URL"
+      - name: Check fixture hash
+        run: echo "$AEA_FIXTURE_SHA256  $AEA_FIXTURE" | shasum -a 256 --check
+      - name: Save fixture cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fixtures/Xcode_27.3_Release_Candidate.aea
+          key: aea-fixture-${{ env.AEA_FIXTURE_SHA256 }}
+      - run: cargo build --release --locked
+      - name: Extract (full verification, default compression)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          ./target/release/xaea extract "$AEA_FIXTURE" "$RUNNER_TEMP/out"
+          # The fixture is no longer needed; free space before validation.
+          rm -f "$AEA_FIXTURE"
+      - name: Deep codesign verification
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/out" -maxdepth 2 -name '*.app' | head -1)
+          [[ -n "$APP" ]] || { echo "::error::No .app in extracted tree"; exit 1; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+      - name: Designated requirement (signed by Apple)
+        run: codesign --verify --deep --strict -R='anchor apple' "$APP"
+      - name: Gatekeeper assessment (spctl)
+        run: spctl --assess --type execute -vv "$APP"
+      # Mimic a downloaded app by tagging the bundle with a quarantine
+      # attribute, then re-assess and re-verify. Only the bundle root is
+      # tagged (as a browser/curl download would); the attribute must not
+      # break the seal or the Gatekeeper verdict.
+      - name: Quarantined assessment
+        run: |
+          set -euo pipefail
+          xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");xaea-ci;" "$APP"
+          xattr -p com.apple.quarantine "$APP"
+          spctl --assess --type execute -vv "$APP"
+          codesign --verify --deep --strict "$APP"
+      # LaunchServices enforces Gatekeeper on the quarantined bundle at first
+      # launch. Open it hidden and in the background (-g -j) and require the
+      # main executable to appear; a Gatekeeper rejection leaves it unlaunched.
+      - name: Launch quarantined app
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          EXE="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
+          open -g -j -n "$APP"
+          for _ in $(seq 1 60); do
+            if pgrep -f "$EXE" >/dev/null; then
+              echo "launched: $EXE; checking it stays up"
+              sleep 15
+              if ! pgrep -f "$EXE" >/dev/null; then
+                echo "::error::App exited within 15s of launching"
+                exit 1
+              fi
+              lsappinfo list | grep -F "$APP" || true
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::App did not launch within 60s (Gatekeeper rejection?)"
+          log show --last 2m --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent"' | tail -50 || true
+          exit 1
+      # Best-effort desktop capture while the app is still up (pass or fail),
+      # then quit it. Needs a GUI session; never fails the job.
+      - name: Screenshot desktop
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          screencapture -x "$RUNNER_TEMP/shots/desktop.png" || echo "screencapture failed"
+          pkill -f "$APP/Contents/MacOS" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: launch-screenshot
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 14
+
   # cargo audit deferred to a follow-up PR: decide policy for the two
   # verify-only-inapplicable timing advisories (rsa RUSTSEC-2023-0071,
   # crypto-bigint RUSTSEC-2026-0387) — see git history on this branch for
