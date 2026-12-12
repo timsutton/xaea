@@ -185,27 +185,31 @@ pub enum Compress {
 /// the whole run: a volume either stores compressed files or it doesn't
 /// (FAT/exFAT, most network shares, Linux), and an older macOS kernel may not
 /// support a newer algorithm like `lz4` (in which case we fall back to
-/// `lzbitmap` with a warning). Creates `out` when it has to probe it.
+/// `lzbitmap`). Only warn on a codec fallback if the user requested a
+/// specific algorithm. Creates `out` when it has to probe it.
 pub fn resolve_compress(
     out: &Path,
     want: Compress,
-    algo: CompressAlgo,
+    requested: Option<CompressAlgo>,
     dry: bool,
 ) -> Result<Option<CompressAlgo>> {
     if want == Compress::Off || dry {
         return Ok(None);
     }
     std::fs::create_dir_all(out).with_context(|| format!("mkdir {}", out.display()))?;
+    let algo = requested.unwrap_or_default();
     match decmpfs::probe(out, algo) {
         Ok(()) => Ok(Some(algo)),
         Err(e) => {
             if algo != CompressAlgo::Lzbitmap && decmpfs::probe(out, CompressAlgo::Lzbitmap).is_ok()
             {
-                eprintln!(
-                    "warning: {} does not support {} compression ({e:#}); falling back to lzbitmap",
-                    out.display(),
-                    algo.name()
-                );
+                if requested.is_some() {
+                    eprintln!(
+                        "warning: {} does not support {} compression ({e:#}); falling back to lzbitmap",
+                        out.display(),
+                        algo.name()
+                    );
+                }
                 return Ok(Some(CompressAlgo::Lzbitmap));
             }
             if want == Compress::On {

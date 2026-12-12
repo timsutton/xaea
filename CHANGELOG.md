@@ -9,11 +9,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 * On macOS, the new opt-in `extract --dedup` stores duplicate files as
   independently editable APFS clones and may slow extraction. In one Xcode
-  27.3 RC extraction with the default `lzbitmap` compression, it saved 413 MiB
+  27.3 RC extraction with `lzbitmap` compression, it saved 413 MiB
   (10.2%), reducing disk usage from 3.94 GiB to 3.54 GiB.
 
 ### Changed
 
+* On macOS, `extract` now defaults to `--compress-algo mixed`, using LZ4 for
+  small files and likely text and LZBITMAP for the rest. Older Macs fall
+  back to LZBITMAP, which you can also select with `--compress-algo lzbitmap`.
 * During compressed extraction on macOS, `xaea` can now defer small writes
   when the filesystem is busy. On an M4 Max this reduced peak memory by
   about 27% and cut default Xcode 27.3 RC extraction time by about 2%.

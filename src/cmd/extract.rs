@@ -42,7 +42,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
     let compress = extract::resolve_compress(
         out,
         args.compress_policy(),
-        args.compress_algo(),
+        args.compress_algo,
         args.dry_run,
     )
     .with_exit(Exit::Extraction)?;

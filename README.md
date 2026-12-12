@@ -57,7 +57,7 @@ Xcode 27.3 Release Candidate archive (2.02 GiB compressed → 9.72 GiB payload,
 
 | tool / options | MacBook Pro M4 Max (16c / 128 GB) | Mac mini M4 Pro (14c / 64 GB) | usage on disk |
 |---|---:|---:|---:|
-| `xaea` (defaults: APFS `lzbitmap`, full verification) | 6.7 s | 8.4 s | 3.86 GiB |
+| `xaea --compress-algo=lzbitmap` (full verification) | 6.7 s | 8.4 s | 3.86 GiB |
 | `xaea --compress-algo=lz4 --no-checksums` | 5.4 s | 6.8 s | 4.64 GiB |
 | `xaea --no-compress` | 4.8 s | 6.0 s | 10.00 GiB |
 | Apple's `archiveutil extractXcodeAEA` | 38.1 s | 36.6 s | 3.90 GiB |

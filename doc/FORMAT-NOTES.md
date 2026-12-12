@@ -165,9 +165,11 @@ by hand and reading them back through the kernel (`src/decmpfs.rs`):
   are documented in Apple's
   [Compression framework](https://developer.apple.com/documentation/compression/compression_algorithm).
 * **Supported codecs in `xaea` (`--compress-algo`)**: all three share the same
-  odd-inline / even-resource-fork 64 KiB chunk layout:
-  * **LZBITMAP** (types **13 / 14**, `COMPRESSION_LZBITMAP` `0x702`, macOS 12+,
-    default): matches Apple's `archiveutil`. Each encoded chunk is a raw
+  odd-inline / even-resource-fork 64 KiB chunk layout. The macOS default
+  `mixed` chooses between LZ4 and LZBITMAP per file and falls back to
+  LZBITMAP if the volume or kernel cannot read LZ4.
+  * **LZBITMAP** (types **13 / 14**, `COMPRESSION_LZBITMAP` `0x702`, macOS 12+)
+    matches Apple's `archiveutil`. Each encoded chunk is a raw
     `compression_encode_buffer` stream (`"ZBM\x09"…`). Encodes ~350 MB/s per
     M3 Max core, about 2× LZFSE (164 MB/s), for a slightly worse ratio (31.7%
     vs 28.6% on IDEKit).
@@ -230,7 +232,7 @@ Registered handlers on macOS 27.3 (14 types total, none above 16):
 | **7 / 8** | LZVN | `AppleFSCompressionTypeZlib.kext` |
 | **9 / 10** | uncompressed / raw (chunked) | `AppleFSCompressionTypeZlib.kext` |
 | **11 / 12** | LZFSE (`--compress-algo lzfse`) | `AppleFSCompressionTypeZlib.kext` |
-| **13 / 14** | LZBITMAP (`--compress-algo lzbitmap`, default) | `AppleFSCompressionTypeZlib.kext` |
+| **13 / 14** | LZBITMAP (`--compress-algo lzbitmap`) | `AppleFSCompressionTypeZlib.kext` |
 | **15 / 16** | LZ4 (`--compress-algo lz4`, macOS 27+) | `AppleFSCompressionTypeZlib.kext` |
 
 macOS 15 and macOS 26 stop at type 14; macOS 27 adds types 15/16 (`LZ4`).
