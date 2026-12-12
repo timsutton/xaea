@@ -392,7 +392,9 @@ impl Default for Encoder {
 impl Encoder {
     pub fn with_cache(cache: Arc<ChunkCache>) -> Self {
         let mut encoder = Self::new(cache.algo);
-        encoder.cache = Some(cache);
+        if !cache.is_empty() {
+            encoder.cache = Some(cache);
+        }
         encoder
     }
 
@@ -472,6 +474,10 @@ impl Encoder {
         let i = self.next_chunk;
         let start = self.rsrc.len();
         self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(start as u32).to_le_bytes());
+        // Reserve `src.len() + 1` up front so neither a cache-hit copy under
+        // the shard mutex, an encoded chunk, nor the raw fallback (1 + len)
+        // needs to zero-fill or reallocate.
+        self.rsrc.reserve(src.len() + 1);
         let candidate = self.cache.as_ref().and_then(|cache| cache.candidate(src));
         if candidate
             .as_ref()
@@ -483,9 +489,6 @@ impl Encoder {
         // Only an encoding shorter than the input is worth keeping, so
         // offer exactly `src.len()` bytes of room: libcompression returns 0
         // when the stream doesn't fit, and the raw form (1 + len) wins.
-        // Reserve `src.len() + 1` so neither the encoded chunk nor the raw
-        // fallback needs to zero-fill or reallocate.
-        self.rsrc.reserve(src.len() + 1);
         let spare = self.rsrc.spare_capacity_mut();
         // SAFETY: `reserve(src.len() + 1)` guarantees `spare.len() >= src.len()`.
         // `compression_encode_buffer` writes at most `src.len()` bytes and

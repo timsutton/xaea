@@ -7,6 +7,11 @@ use std::sync::Mutex;
 const CAPACITY: usize = 1 << 20;
 const SLOTS: usize = 512;
 
+/// Favor chunks that save the most encoding work per cache byte.
+fn fits_admission(src_len: usize, encoded_len: usize) -> bool {
+    encoded_len * 9 <= src_len * 4
+}
+
 #[derive(Clone, Copy, Default)]
 struct Entry {
     key: u64,
@@ -76,8 +81,12 @@ impl ChunkCache {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.shards.is_empty()
+    }
+
     pub(super) fn candidate(&self, src: &[u8]) -> Option<Candidate<'_>> {
-        if src.len() < 4096 || self.shards.is_empty() {
+        if src.len() < 4096 || src.len() > CHUNK || self.shards.is_empty() {
             return None;
         }
         let mut key = src.len() as u64;
@@ -86,6 +95,9 @@ impl ChunkCache {
             let word = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
             key = (key ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
+        // Mix upper bits down and multiply once more so differences near the
+        // end of the chunk spread into both the shard index and slot index.
+        key = (key ^ (key >> 33)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         // Use separate bits for the shard and its direct-mapped index.
         let shard = &self.shards[(key >> 32) as usize % self.shards.len()];
         Some(Candidate {
@@ -117,6 +129,12 @@ impl Candidate<'_> {
             let Some(data) = shard.lookup(self.key) else {
                 return false;
             };
+            // Every admitted entry satisfies `fits_admission`; reject
+            // oversized collisions before copying so `out` never reallocates
+            // past the caller's reservation while holding the shard mutex.
+            if !fits_admission(src.len(), data.len()) {
+                return false;
+            }
             out.extend_from_slice(data);
         }
         // Lazily allocate a reusable decode buffer once per worker.
@@ -136,8 +154,7 @@ impl Candidate<'_> {
     }
 
     pub(super) fn remember(&self, src_len: usize, encoded: &[u8]) {
-        // Favor chunks that save the most encoding work per cache byte.
-        if encoded.len() * 9 <= src_len * 4 {
+        if fits_admission(src_len, encoded.len()) {
             self.shard.lock().unwrap().insert(self.key, encoded);
         }
     }
@@ -174,6 +191,57 @@ mod tests {
         assert_eq!(cache(CompressAlgo::Lzfse, CAPACITY as u64 - 1), 0);
         assert_eq!(cache(CompressAlgo::Lzbitmap, 8 << 20), 8);
         assert_eq!(cache(CompressAlgo::Lzbitmap, u64::MAX), 256);
+    }
+
+    #[test]
+    fn empty_cache_omits_encoder_handle() {
+        use super::super::Encoder;
+        use std::sync::Arc;
+
+        let lz4 = Arc::new(ChunkCache::new(CompressAlgo::Lz4, u64::MAX));
+        assert!(Encoder::with_cache(lz4).cache.is_none());
+
+        let tiny = Arc::new(ChunkCache::new(CompressAlgo::Lzbitmap, CAPACITY as u64 - 1));
+        assert!(Encoder::with_cache(tiny).cache.is_none());
+
+        let active = Arc::new(ChunkCache::new(CompressAlgo::Lzbitmap, CAPACITY as u64));
+        assert!(Encoder::with_cache(active).cache.is_some());
+    }
+
+    #[test]
+    fn oversized_collision_is_rejected_before_copy() {
+        let cache = ChunkCache::new(CompressAlgo::Lzbitmap, CAPACITY as u64);
+        let src = vec![b'x'; 4096];
+        let candidate = cache.candidate(&src).unwrap();
+        // Insert an entry that would exceed `fits_admission` for `src.len()`,
+        // simulating a 64-bit key collision with a larger chunk.
+        let oversized = vec![0x5a; 4096 * 4 / 9 + 1];
+        candidate
+            .shard
+            .lock()
+            .unwrap()
+            .insert(candidate.key, &oversized);
+
+        let mut out = Vec::with_capacity(1);
+        out.push(42);
+        let mut decoded = Vec::new();
+        let mut scratch = vec![0; 1];
+        assert!(!candidate.reuse(&src, &mut out, &mut decoded, &mut scratch));
+        assert_eq!(out, [42]);
+        assert_eq!(out.capacity(), 1);
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn trailing_bit_change_mixes_into_shard_and_slot() {
+        let cache = ChunkCache::new(CompressAlgo::Lzbitmap, 256 * CAPACITY as u64);
+        let a = vec![0u8; CHUNK];
+        let mut b = a.clone();
+        b[CHUNK - 1] ^= 0x80;
+        let ca = cache.candidate(&a).unwrap();
+        let cb = cache.candidate(&b).unwrap();
+        assert!(!std::ptr::eq(ca.shard, cb.shard));
+        assert_ne!(ca.key as usize % SLOTS, cb.key as usize % SLOTS);
     }
 
     #[cfg(target_os = "macos")]
