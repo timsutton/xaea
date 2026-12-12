@@ -157,9 +157,9 @@ pub struct Opts {
     pub prealloc: bool,
     #[cfg(target_os = "macos")]
     pub dedup: bool,
-    /// Existing extracted tree to clone unchanged files from on APFS.
+    /// Existing extracted trees to clone unchanged files from on APFS.
     #[cfg(target_os = "macos")]
-    pub base: Option<PathBuf>,
+    pub base: Vec<PathBuf>,
     /// Enforce MACs and signature/chain policy (default on; `--no-verify`
     /// clears).
     pub verify: bool,
@@ -391,18 +391,20 @@ fn extract_body(
         None
     };
     #[cfg(target_os = "macos")]
-    let base_tree = if let Some(base_dir) = &opts.base {
+    let base_tree = if !opts.base.is_empty() {
         if opts.dry {
-            let meta = std::fs::metadata(base_dir)
-                .with_context(|| format!("--base {}", base_dir.display()))?;
-            ensure!(
-                meta.is_dir(),
-                "--base {} is not a directory",
-                base_dir.display()
-            );
+            for base_dir in &opts.base {
+                let meta = std::fs::metadata(base_dir)
+                    .with_context(|| format!("--base {}", base_dir.display()))?;
+                ensure!(
+                    meta.is_dir(),
+                    "--base {} is not a directory",
+                    base_dir.display()
+                );
+            }
             None
         } else {
-            base::BaseTree::new(base_dir, &opts.out, compress_algo)?.map(Arc::new)
+            base::BaseTree::new(&opts.base, &opts.out, compress_algo)?.map(Arc::new)
         }
     } else {
         None

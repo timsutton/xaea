@@ -326,10 +326,11 @@ impl Writer {
             );
         };
         while let Some(piece) = Self::recv_piece(rx, pool) {
-            let matched = {
-                let scratch = self.base.as_mut().unwrap().scratch_mut();
-                sc.verify_piece(piece.bytes(), scratch)
-            };
+            let matched = self
+                .base
+                .as_mut()
+                .unwrap()
+                .verify_stream_piece(&mut sc, piece.bytes());
             if !matched {
                 return self.run_stream_write(
                     path,
