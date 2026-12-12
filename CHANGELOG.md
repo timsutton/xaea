@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Added
+
+* On macOS, the new opt-in `extract --dedup` stores duplicate files as
+  independently editable APFS clones and may slow extraction. In one Xcode
+  27.3 RC extraction with the default `lzbitmap` compression, it saved 413 MiB
+  (10.2%), reducing disk usage from 3.94 GiB to 3.54 GiB.
+
 ### Changed
 
 * On little-endian ARM64 (Apple Silicon and Linux aarch64), LZMA decoding now

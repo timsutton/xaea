@@ -84,9 +84,59 @@ fn synthetic_verifies_green() {
 fn synthetic_extract_fidelity() {
     let (dir, _, stats) = extract_fidelity("fidelity", &["--no-compress"]);
     assert_eq!(stats["compressed"], false);
+    assert!(stats.get("cloned").is_none());
     assert_eq!(stats["verified"], true);
     assert_eq!(stats["checksums"], true);
     fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dedup_preserves_verified_tree_and_dry_run() {
+    for flag in ["--no-compress", "--compress-algo=lzfse"] {
+        let (dir, _, stats) = extract_fidelity("dedup", &["--dedup", flag]);
+        assert_eq!(stats["verified"], true);
+        assert_eq!(stats["checksums"], true);
+        // The signed synthetic archive has no duplicate files.
+        assert_eq!(stats["cloned"], 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    let dir = tmpdir("dedup-dry");
+    let out = dir.join("out");
+    let run = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(&out)
+        .args(["--dedup", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    assert!(!out.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dedup_help_is_macos_only() {
+    for flag in ["-h", "--help"] {
+        let run = xaea().args(["extract", flag]).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).contains("--dedup"),
+            cfg!(target_os = "macos"),
+            "{flag}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn dedup_requires_macos() {
+    let run = xaea()
+        .args(["extract", "--dedup", "unused.aea"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("--dedup"));
 }
 
 #[test]

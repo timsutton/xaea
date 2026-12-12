@@ -20,5 +20,10 @@ fn every_shell_generates_a_script() {
         );
         let script = String::from_utf8(out.stdout).expect("utf-8 script");
         assert!(script.contains("xaea"), "{shell}: script never names xaea");
+        assert_eq!(
+            script.contains("dedup"),
+            cfg!(target_os = "macos"),
+            "{shell}"
+        );
     }
 }
