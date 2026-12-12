@@ -6,8 +6,6 @@ on:
     paths-ignore:
       - '**.md'
   pull_request:
-    paths-ignore:
-      - '**.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,7 +22,54 @@ env:
   RUST_VERSION: 1.100.0
 
 jobs:
+  changes:
+    name: Check changed files
+    runs-on: ubuntu-latest
+    outputs:
+      markdown_only: ${{ steps.diff.outputs.markdown_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          markdown_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Count both sides of renames, including code renamed to Markdown.
+            files=$(git diff --no-renames --name-only "$BASE...$HEAD_SHA" -- . ':(exclude)*.md')
+            if [[ -z "$files" ]]; then
+              markdown_only=true
+            fi
+          fi
+          echo "markdown_only=$markdown_only" >> "$GITHUB_OUTPUT"
+
+  required:
+    name: CI passed
+    needs: [changes, clippy, test-linux]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          MARKDOWN_ONLY: ${{ needs.changes.outputs.markdown_only }}
+          CLIPPY: ${{ needs.clippy.result }}
+          TEST: ${{ needs.test-linux.result }}
+        run: |
+          [[ "$CHANGES" == success ]] || exit 1
+          case "$MARKDOWN_ONLY" in
+            true)  [[ "$CLIPPY" == skipped && "$TEST" == skipped ]] ;;
+            false) [[ "$CLIPPY" == success && "$TEST" == success ]] ;;
+            *) exit 1 ;;
+          esac
+
   fmt:
+    needs: changes
+    if: needs.changes.outputs.markdown_only == 'false'
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -36,6 +81,8 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    needs: changes
+    if: needs.changes.outputs.markdown_only == 'false'
     name: Clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -51,14 +98,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, macos-15]
-    steps:
+  # Keep only the Linux test required, as in the original branch rules.
+  test-linux:
+    needs: changes
+    if: needs.changes.outputs.markdown_only == 'false'
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps: &test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -72,7 +118,20 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --locked --test e2e synthetic_extract_compress_algos -- --nocapture
 
+  test:
+    needs: changes
+    if: needs.changes.outputs.markdown_only == 'false'
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    steps: *test-steps
+
   linux-docker:
+    needs: changes
+    if: needs.changes.outputs.markdown_only == 'false'
     name: Linux Docker image
     runs-on: ubuntu-latest
     steps:
@@ -82,6 +141,7 @@ jobs:
       - run: scripts/linux.sh rustc --version | grep -F "rustc $RUST_VERSION "
 
   fixture:
+    needs: changes
     name: Real fixture (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -90,7 +150,9 @@ jobs:
         os: [ubuntu-latest, macos-latest, macos-15]
     # The fixture URL lives in an Actions secret, which fork PRs (and
     # Dependabot) can't read; skip the job there instead of failing.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      needs.changes.outputs.markdown_only == 'false' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     env:
       AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
       AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
