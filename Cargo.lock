@@ -575,8 +575,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "lzma-turbo"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df4d47b3d2de246d8a1dc5ec9dd76a6218b396f44919c3dcb148743f403efe3e"
+source = "git+https://github.com/timsutton/lzma-turbo?branch=arm64-lzma-fast-match-litm#6c30a959bd3582cc59c6447c1d2dc2385128f1f0"
 dependencies = [
  "crc-turbo",
  "sha2",

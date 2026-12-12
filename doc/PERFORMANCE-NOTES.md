@@ -1124,6 +1124,75 @@ The cache holds at most 256 MiB of payload plus 3 MiB of index entries on
 read-ahead window and 1/32 of the uncompressed archive size. Archives
 with few duplicates may see no benefit.
 
+## ARM64 LZMA decoder fork (2026-12-12)
+
+`Cargo.toml` patches `lzma-turbo` (`=0.12.2`) via `[patch.crates-io]` to
+[`timsutton/lzma-turbo`](https://github.com/timsutton/lzma-turbo) (branch
+`arm64-lzma-fast-match-litm`, based on upstream `v0.12.2`). Upstream's
+`asm-provenance` job requires the shipped loop to match the 7-Zip SDK byte for
+byte, so an upstream proposal would need to preserve that reference loop and
+separately validate the optimized variant.
+
+Two changes to `src/lzma/decode_opt/lzma_dec_opt_aarch64.S` paid off on M4
+(gated on `target_endian = "little"` in `src/lzma/decode_opt/mod.rs` because
+the tail byte shifts `lsr 56`/`lsr 24` assume little-endian AArch64):
+
+- **Word-wide match copies (`Lcopy8` / `Lcopy4`)**: Copy matches in 8- or
+  4-byte words when both length and distance allow (`curLen >= 4`, `rep0 >= 4`,
+  and `curLen >= 9`, `rep0 >= 8` for `Lcopy8`). The final word ends exactly at
+  the end of the match and may overlap the previous store. If the source wraps
+  around the dictionary, fall back to the original loop. (In an early prototype
+  the last load could reread bytes just overwritten when the wrapped source was
+  slightly ahead of the destination; the Xcode RC checksum caught this on
+  segment 492.) Adding extra branches to avoid the redundant 4-byte copy on
+  `curLen == 4` and route `curLen == 8` to `Lcopy8` was slightly slower on M4
+  Pro dry runs (3.805 s vs 3.791 s), so the simpler branch structure was kept.
+- **Branchless matched-literal normalization (`LITM_NORM_LSR`)**: Use
+  conditional selects for range normalization while decoding matched literals,
+  hiding normalization behind the probability-table load dependency. A normal
+  call reserves 20 bytes (`LZMA_REQUIRED_INPUT_MAX`) beyond `buf_limit`, while
+  a single-symbol call (`buf_start == buf_limit`) guarantees only the bytes
+  consumed by that symbol. Dispatching `buf_start == buf_limit` to the portable
+  decoder prevents speculative reads past the end of the caller's input slice.
+  Applying conditional selects to all normalizations was slower.
+
+`tests/lzma_decoder.rs` checks output, input consumption, status, and errors
+against `Lzma2Decoder::new_portable` across a 4 KiB dictionary, short and
+near-window match distances, limited input/output slices, truncations, and bit
+flips, and maps every streaming/truncated input slice flush against a
+`PROT_NONE` guard page on 64-bit Unix so a regression in the single-symbol
+guard faults immediately. The fork branch also passes `lzma-turbo`'s full test
+suite, `asm_parity`, and front/back `guard_pages` (`--include-ignored`).
+
+### Xcode 27.3 RC results
+
+Full verification, default LZBITMAP, release builds, fresh APFS directories.
+Each pair used the same `xaea` revision, changing only `lzma-turbo` (crates.io
+`0.12.2` vs `timsutton/lzma-turbo` `arm64-lzma-fast-match-litm`). Full
+extractions used `/usr/bin/time -l` with alternating AB/BA pair order and a 2 s
+settle after cleanup; dry runs used `scripts/bench.py -d` (1 warmup + 5 runs).
+
+| Machine and baseline | Baseline / patched | Mean before → after | Time saved |
+|---|---|---|---:|
+| M4 Pro, `2e97fcf`, dry run (5 runs) | 3.997 ± 0.014 s / 3.791 ± 0.006 s (54.0 → 51.2 core-s) | 3.997 → 3.791 s | 5.2% |
+| M4 Pro, `2e97fcf`, full (3 AB/BA pairs) | 8.93/8.79, 8.83/8.66, 8.90/8.67 (95.5 → 92.9 core-s) | 8.887 → 8.707 s | 2.0% |
+| M4 Max, PR #160 prototype (pre-fallback), full (4 AB/BA pairs) | 6.55/6.43, 6.67/6.44, 6.70/6.51, 6.63/6.57 | 6.638 → 6.488 s | 2.3% |
+
+The pre-fallback prototype on M4 Max predates the `buf_start < buf_limit`
+dispatch guard (which does not fire on full AEA segments) and PR #162/#163;
+that combined cache and decoder build also verified and extracted Xcode 27.3
+beta 2 on the M4 Max.
+
+Other prototypes tested in the same investigation:
+
+- Giving prepared batches to a separate queue with six filesystem writers
+  took 7.60–8.29 s on M4 Max with 12, 14 or 16 CPU workers, versus
+  6.71–6.77 s for the unified pool (CLI elapsed). Peak RSS fell, but the
+  extra queue hurt throughput.
+- Having `lzma-turbo` use the final output allocation as the LZMA2 dictionary
+  took 3.96 vs 3.99 s in two M4 Pro dry-run pairs. This would require
+  another dependency API change for less than 1% in the decode-heavy case.
+
 ## Re-measuring
 
 ```sh
