@@ -1517,16 +1517,26 @@ M4 Max showed:
 
 For files ≥ 128 KiB (`DEFAULT_MIN_BYTES`), each worker:
 
-1. Resolves the archive-relative path against `--base` (handling exact matches,
-   pointing directly at a renamed bundle like `Xcode-beta.app`, or pointing at
-   a parent directory containing a single renamed bundle).
-2. Opens the base candidate with `O_NOFOLLOW | O_NONBLOCK`, checks same-device,
+1. Resolves the archive-relative path against one or more `--base` roots in
+   order (handling exact matches, pointing directly at a renamed bundle like
+   `Xcode-beta.app`, or pointing at a parent directory such as `/Applications`
+   containing multiple sibling bundles). Each `--base` directory is snapshotted
+   once up front before extraction writes into the output directory so
+   extracting directly into `--base` (e.g. `xaea x --base /Applications
+   Xcode.aea /Applications`) never matches the new output bundle. Within a
+   parent directory, sibling bundles are filtered by bundle family prefix and
+   extension (so `Xcode*.app` matches `Xcode.app`, `Xcode-beta.app`, and
+   `Xcode_26.5.app` while skipping unrelated apps), deduplicated by `(dev,
+   ino)` to avoid checking symlink aliases twice, and ordered newest `mtime`
+   first (breaking ties by real directory before symlink, then descending
+   natural stem order).
+2. Opens each candidate with `O_NOFOLLOW | O_NONBLOCK`, checks same-device,
    exact size, and compatible compression flags (`--no-compress` rejects
    `UF_COMPRESSED`; explicit `--compress-algo` requires a matching codec;
    default `mixed` accepts any standard kernel-readable APFS decmpfs codec).
-3. For batch files ≥ 256 KiB, probes tail 32 KiB (catches Mach-O
-   `LC_CODE_SIGNATURE` changes immediately), head 4 KiB, and mid 4 KiB before
-   calling `fclonefileat`.
+3. For batch files ≥ 64 KiB, probes tail 32 KiB (catches Mach-O
+   `LC_CODE_SIGNATURE` changes immediately, even with trailing signature
+   padding), head 4 KiB, and mid 4 KiB before calling `fclonefileat`.
 4. Stages the clone via `fclonefileat(..., CLONE_NOOWNERCOPY)` into a
    per-worker `0o700` staging directory on the output volume, verifies xattrs
    (only `com.apple.provenance` allowed beyond hidden compression xattrs),
@@ -1535,8 +1545,9 @@ For files ≥ 128 KiB (`DEFAULT_MIN_BYTES`), each worker:
    out TOCTOU races on a concurrently modified base tree.
 5. Atomically publishes the verified clone with `renameatx_np(..., RENAME_EXCL)`
    under `IoGate`. Multi-piece streaming files (e.g. `CoreTypes.pkg`, 298 MiB)
-   verify incrementally per piece and replay the already-verified prefix from
-   the private clone if a later piece diverges.
+   verify incrementally per piece, failing over to subsequent bases if a later
+   piece diverges, and replay the already-verified prefix from the private
+   clone if no base matches.
 
 ### Physical APFS disk space and speed (M4 Max, Xcode 27.3 RC)
 
@@ -1571,3 +1582,27 @@ structure, modes, symlinks, and byte-for-byte contents across all 167,551
 entries (126,208 regular files), `codesign --verify --deep --strict` passed,
 base tree metadata/hashes remained untouched, and mutating both plain and
 `UF_COMPRESSED` cloned files left the base tree unchanged.
+
+#### Multi-base and `/Applications` scanning overhead (M4 Max, Xcode 27.3 RC)
+
+Across 5 alternating rounds on M4 Max (`Xcode_27.3_Release_Candidate.aea`,
+default `mixed`, CLI wall seconds, 3,895 cloned files; 1,838 files ≥ 128 KiB
+have identical size but different bytes vs Beta 2, 460 have different size,
+and 1 is missing):
+
+| Mode | Wall (median / mean / min) | Cloned |
+|------|---------------------------:|-------:|
+| Stock (`mixed`) | 6.557 s / 6.565 s / 6.455 s | — |
+| 1-base (`--base Xcode_27.3_beta_2.app`) | 6.570 s / 6.518 s / 6.315 s | 3,895 |
+| 5-base (4 empty miss + Beta 2) | 6.483 s / 6.481 s / 6.364 s | 3,895 |
+| 5-base (`--base <apps>`, 5 full Beta 2 clones + symlink alias + 3 unrelated `.app`s) | 6.998 s / 6.939 s / 6.824 s | 3,895 |
+
+Checking 4 older bundles that miss via `ENOENT` added zero measurable wall
+time. The 5-full-clone stress test (worst case where every one of the 1,838
+same-size modified files opens and probes across all 5 bundles) added ~0.37 s
+(+5.7%) over stock; shrinking the tail probe from 32 KiB to 4 KiB regressed
+this case to 7.204 s mean (+0.56 s) because Mach-O code signatures frequently
+have identical trailing 4 KiB padding, so the 32 KiB tail probe was kept.
+Extracting directly into the `--base` parent directory (`xaea extract --base
+<apps> RC.aea <apps>`) cloned all 3,895 files without colliding with the new
+`Xcode.app` and passed `codesign --verify --deep --strict`.

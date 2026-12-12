@@ -1,17 +1,22 @@
-//! Opt-in APFS incremental extraction against an existing base tree (`--base`).
+//! Opt-in APFS incremental extraction against one or more existing base trees
+//! (`--base`).
 //!
 //! For files at or above [`DEFAULT_MIN_BYTES`] (128 KiB), looks up the matching
-//! relative path in the base tree (accounting for renamed top-level bundle
-//! directories such as `Xcode-beta.app` vs `Xcode.app`), stages an APFS
+//! relative path across the configured base trees (in order, accounting for
+//! renamed top-level bundle directories such as `Xcode-beta.app` or
+//! `Xcode_26.5.app` vs `Xcode.app`, including scanning matching sibling bundles
+//! inside a parent directory such as `/Applications`), stages an APFS
 //! copy-on-write clone in a per-worker private `0o700` directory, verifies
 //! metadata, extended attributes, compression policy, and every byte against
 //! the decoded archive payload, and only then atomically publishes it
 //! (`renameatx_np(..., RENAME_EXCL)`) into the output tree. Any mismatch or
-//! error falls back transparently to the normal encode/write path.
+//! error falls back transparently to the next candidate base or the normal
+//! encode/write path.
 
 use crate::decmpfs::CompressAlgo;
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -22,6 +27,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, Per
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 use tempfile::{Builder, TempDir};
 
 /// `CLONE_NOOWNERCOPY` from `<sys/clonefile.h>`: do not copy ownership from the
@@ -39,8 +45,8 @@ pub(super) const DEFAULT_MIN_BYTES: u64 = 128 << 10;
 
 /// Above this size, probe tail/head/mid slices on the base file before calling
 /// `fclonefileat` to reject same-size modified binaries (e.g. re-signed Mach-O
-/// files) without staging or scanning their entire body.
-const PRECHECK_MIN_BYTES: usize = 256 << 10;
+/// files) without staging or unlinking a clone in APFS.
+const PRECHECK_MIN_BYTES: usize = 64 << 10;
 
 /// Scratch buffer size for reading and verifying cloned files (4 × 64 KiB APFS
 /// compression chunks per `read` syscall).
@@ -203,20 +209,130 @@ impl Drop for StagedClone {
     }
 }
 
-#[derive(Clone)]
-enum PrefixTarget {
-    /// Look up `base_dir / rel` verbatim.
-    Direct,
-    /// Strip the archive's first path component and look up `dir / rest`.
-    StripTop(PathBuf),
+/// Split a directory entry name into `(stem, ext)` at its final `.` (when both
+/// sides are non-empty, e.g. `("Xcode-beta", ".app")`).
+fn split_stem_ext(name: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(dot) = name.iter().rposition(|&b| b == b'.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        (&name[..dot], &name[dot..])
+    } else {
+        (name, b"")
+    }
 }
+
+/// Leading family prefix of a bundle stem (before the first separator or ASCII
+/// digit), e.g. `Xcode-beta` → `Xcode`, `Xcode_26.5` → `Xcode`.
+fn family_prefix(stem: &[u8]) -> &[u8] {
+    let end = stem
+        .iter()
+        .position(|b| matches!(b, b'-' | b'_' | b' ' | b'.') || b.is_ascii_digit())
+        .unwrap_or(stem.len());
+    if end > 0 { &stem[..end] } else { stem }
+}
+
+/// Return true if `cand` belongs to the same renamed-bundle family as `top`
+/// (e.g. `Xcode_26.5.app` and `Xcode-beta.app` both match `Xcode.app`, and
+/// `Xcode.app` matches `Xcode-beta.app`, while `Safari.app` and
+/// `XcodeHelper.app` do not).
+fn bundle_family_matches(cand: &OsStr, top: &OsStr) -> bool {
+    let cand_bytes = cand.as_bytes();
+    let top_bytes = top.as_bytes();
+    let (top_stem, top_ext) = split_stem_ext(top_bytes);
+    let cand_stem = if top_ext.is_empty() {
+        cand_bytes
+    } else {
+        let Some(prefix_len) = cand_bytes.len().checked_sub(top_ext.len()) else {
+            return false;
+        };
+        if !cand_bytes[prefix_len..].eq_ignore_ascii_case(top_ext) {
+            return false;
+        }
+        &cand_bytes[..prefix_len]
+    };
+    let family = family_prefix(top_stem);
+    if cand_stem.len() < family.len() || !cand_stem[..family.len()].eq_ignore_ascii_case(family) {
+        return false;
+    }
+    if cand_stem.len() == family.len() {
+        return true;
+    }
+    let next = cand_stem[family.len()];
+    matches!(next, b'-' | b'_' | b' ' | b'.') || next.is_ascii_digit()
+}
+
+/// Case-insensitive natural-order comparison so `Xcode_26.10` sorts after
+/// `Xcode_26.9` when timestamps tie.
+fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let a_start = i;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_num = &a[a_start..i];
+            let b_num = &b[b_start..j];
+            let a_trim = &a_num[a_num.iter().position(|&c| c != b'0').unwrap_or(a_num.len())..];
+            let b_trim = &b_num[b_num.iter().position(|&c| c != b'0').unwrap_or(b_num.len())..];
+            match a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+            {
+                Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        let ca = a[i].to_ascii_lowercase();
+        let cb = b[j].to_ascii_lowercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+        i += 1;
+        j += 1;
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Pre-extraction snapshot of a direct child directory (or symlink to one)
+/// inside a `--base` directory.
+struct ChildDir {
+    name: OsString,
+    path: PathBuf,
+    dev_ino: (u64, u64),
+    mtime: Option<SystemTime>,
+    is_real_dir: bool,
+}
+
+/// Pre-extraction snapshot of one `--base <DIR>` argument.
+///
+/// Snapshotting before extraction starts ensures that extracting directly into
+/// a directory also passed as `--base` (e.g. `xaea x --base /Applications
+/// Xcode.aea /Applications`) never mistakes the newly created output bundle
+/// for a base candidate.
+struct BaseSource {
+    dir: PathBuf,
+    dev_ino: (u64, u64),
+    child_dirs: Vec<ChildDir>,
+    child_names: HashSet<OsString>,
+    non_hidden_count: usize,
+}
+
+type PrefixKey = (OsString, Option<OsString>);
 
 /// Shared incremental base-tree configuration and staging root.
 pub(super) struct BaseTree {
-    base_dir: PathBuf,
-    base_dev: u64,
-    single_subdir: Option<OsString>,
-    prefix_map: RwLock<HashMap<OsString, PrefixTarget>>,
+    sources: Vec<BaseSource>,
+    top_level_roots: Arc<[PathBuf]>,
+    out_dev: u64,
+    out_dev_ino: (u64, u64),
+    prefix_map: RwLock<HashMap<PrefixKey, Arc<[PathBuf]>>>,
     staging: TempDir,
     next_worker_id: AtomicUsize,
     compress_algo: Option<CompressAlgo>,
@@ -226,71 +342,115 @@ pub(super) struct BaseTree {
 }
 
 impl BaseTree {
-    /// Validate `base_dir` and prepare a private staging root on `out_root`.
+    /// Validate `base_dirs` and prepare a private staging root on `out_root`.
     ///
-    /// Returns `Ok(None)` (with a warning) if `base_dir` resides on a different
-    /// volume than `out_root` so cloning cannot succeed.
+    /// Bases on a different volume than `out_root` are warned about and
+    /// skipped. Returns `Ok(None)` if `base_dirs` is empty or no base resides
+    /// on the same volume as `out_root`.
     pub(super) fn new(
-        base_dir: &Path,
+        base_dirs: &[PathBuf],
         out_root: &Path,
         compress_algo: Option<CompressAlgo>,
     ) -> Result<Option<Self>> {
-        Self::new_with_min(base_dir, out_root, compress_algo, DEFAULT_MIN_BYTES)
+        Self::new_with_min(base_dirs, out_root, compress_algo, DEFAULT_MIN_BYTES)
     }
 
     fn new_with_min(
-        base_dir: &Path,
+        base_dirs: &[PathBuf],
         out_root: &Path,
         compress_algo: Option<CompressAlgo>,
         min_bytes: u64,
     ) -> Result<Option<Self>> {
-        let base_meta = std::fs::metadata(base_dir)
-            .with_context(|| format!("--base {}", base_dir.display()))?;
-        if !base_meta.is_dir() {
-            bail!("--base {} is not a directory", base_dir.display());
-        }
-        let out_meta =
-            std::fs::metadata(out_root).with_context(|| format!("stat {}", out_root.display()))?;
-        if base_meta.dev() != out_meta.dev() {
-            eprintln!(
-                "warning: --base {} is on a different volume than {}; writing files normally",
-                base_dir.display(),
-                out_root.display()
-            );
+        if base_dirs.is_empty() {
             return Ok(None);
         }
+        // Validate every `--base` argument up front before checking volumes or
+        // creating staging directories.
+        let mut validated = Vec::with_capacity(base_dirs.len());
+        for base_dir in base_dirs {
+            let meta = std::fs::metadata(base_dir)
+                .with_context(|| format!("--base {}", base_dir.display()))?;
+            if !meta.is_dir() {
+                bail!("--base {} is not a directory", base_dir.display());
+            }
+            validated.push((base_dir, meta));
+        }
+
+        let out_meta =
+            std::fs::metadata(out_root).with_context(|| format!("stat {}", out_root.display()))?;
+        let out_dev = out_meta.dev();
+        let out_dev_ino = (out_dev, out_meta.ino());
+
+        let mut sources = Vec::new();
+        for (base_dir, base_meta) in validated {
+            if base_meta.dev() != out_dev {
+                eprintln!(
+                    "warning: --base {} is on a different volume than {}; skipping",
+                    base_dir.display(),
+                    out_root.display()
+                );
+                continue;
+            }
+            let mut child_dirs = Vec::new();
+            let mut child_names = HashSet::new();
+            let mut non_hidden_count = 0usize;
+            if let Ok(entries) = std::fs::read_dir(base_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.as_bytes().starts_with(b".") {
+                        continue;
+                    }
+                    non_hidden_count += 1;
+                    child_names.insert(name.clone());
+                    let path = base_dir.join(&name);
+                    if let Ok(meta) = std::fs::metadata(&path)
+                        && meta.is_dir()
+                        && meta.dev() == out_dev
+                    {
+                        let is_real_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+                        child_dirs.push(ChildDir {
+                            name,
+                            path,
+                            dev_ino: (meta.dev(), meta.ino()),
+                            mtime: meta.modified().ok(),
+                            is_real_dir,
+                        });
+                    }
+                }
+            }
+            sources.push(BaseSource {
+                dir: base_dir.to_path_buf(),
+                dev_ino: (base_meta.dev(), base_meta.ino()),
+                child_dirs,
+                child_names,
+                non_hidden_count,
+            });
+        }
+        if sources.is_empty() {
+            return Ok(None);
+        }
+
+        let mut seen_top = HashSet::new();
+        let mut top_level_roots = Vec::new();
+        for src in &sources {
+            if src.dev_ino != out_dev_ino && seen_top.insert(src.dev_ino) {
+                top_level_roots.push(src.dir.clone());
+            }
+        }
+
+        // Create staging after snapshotting so it never appears in any source's
+        // pre-extraction child list.
         let staging = Builder::new()
             .prefix(".xaea-base-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(out_root)
             .with_context(|| format!("create staging dir in {}", out_root.display()))?;
 
-        // Check if `base_dir` has a single non-hidden directory child (e.g. a
-        // parent folder containing only `Xcode-beta.app`).
-        let mut single_subdir: Option<OsString> = None;
-        let mut non_hidden_count = 0usize;
-        if let Ok(entries) = std::fs::read_dir(base_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.as_bytes().starts_with(b".") {
-                    continue;
-                }
-                non_hidden_count += 1;
-                if non_hidden_count == 1 {
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        single_subdir = Some(name);
-                    }
-                } else {
-                    single_subdir = None;
-                    break;
-                }
-            }
-        }
-
         Ok(Some(Self {
-            base_dir: base_dir.to_path_buf(),
-            base_dev: base_meta.dev(),
-            single_subdir,
+            sources,
+            top_level_roots: Arc::from(top_level_roots),
+            out_dev,
+            out_dev_ino,
             prefix_map: RwLock::new(HashMap::new()),
             staging,
             next_worker_id: AtomicUsize::new(0),
@@ -320,79 +480,99 @@ impl BaseTree {
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// Resolve an archive-relative path `rel` into `buf` under `self.base_dir`.
-    fn resolve_path(&self, rel: &Path, buf: &mut PathBuf) {
-        buf.clear();
-        let bytes = rel.as_os_str().as_bytes();
-        let Some(slash) = bytes.iter().position(|&b| b == b'/') else {
-            buf.push(&self.base_dir);
-            buf.push(rel);
-            return;
-        };
-        let top = OsStr::from_bytes(&bytes[..slash]);
-        let rest_bytes = &bytes[slash + 1..];
-        let rest = Path::new(OsStr::from_bytes(rest_bytes));
-
-        if let Some(target) = self.prefix_map.read().unwrap().get(top) {
-            match target {
-                PrefixTarget::Direct => {
-                    buf.push(&self.base_dir);
-                    buf.push(rel);
-                }
-                PrefixTarget::StripTop(dir) => {
-                    buf.push(dir);
-                    buf.push(rest);
-                }
-            }
-            return;
+    /// Return ordered, `(dev, ino)`-deduplicated candidate root directories
+    /// whose relative layout matches `rest` under `top` (with optional leading
+    /// subdirectory `second_dir`).
+    fn roots_for(&self, top: &OsStr, second_dir: Option<&OsStr>) -> Arc<[PathBuf]> {
+        let key: PrefixKey = (top.to_os_string(), second_dir.map(OsStr::to_os_string));
+        if let Some(roots) = self.prefix_map.read().unwrap().get(&key) {
+            return roots.clone();
         }
-
-        let second = match rest_bytes.iter().position(|&b| b == b'/') {
-            Some(i) => OsStr::from_bytes(&rest_bytes[..i]),
-            None => OsStr::from_bytes(rest_bytes),
-        };
-        let resolved = self.compute_target(top, second);
+        let resolved = self.compute_targets(top, second_dir);
         let mut map = self.prefix_map.write().unwrap();
-        let target = map.entry(top.to_os_string()).or_insert(resolved);
-        match target {
-            PrefixTarget::Direct => {
-                buf.push(&self.base_dir);
-                buf.push(rel);
-            }
-            PrefixTarget::StripTop(dir) => {
-                buf.push(dir);
-                buf.push(rest);
-            }
-        }
+        map.entry(key).or_insert(resolved).clone()
     }
 
-    fn compute_target(&self, top: &OsStr, second: &OsStr) -> PrefixTarget {
-        // 1. Exact top-level match (`base/Xcode.app` exists and is a dir).
-        if std::fs::metadata(self.base_dir.join(top)).is_ok_and(|m| m.is_dir()) {
-            return PrefixTarget::Direct;
-        }
-        // 2. `base` itself is the renamed bundle root (`base/Contents` exists).
-        if !second.is_empty() && std::fs::symlink_metadata(self.base_dir.join(second)).is_ok() {
-            return PrefixTarget::StripTop(self.base_dir.clone());
-        }
-        // 3. `base` contains a single subdir which is the renamed bundle root
-        //    (`base/Xcode-beta.app/Contents` exists).
-        if let Some(child) = &self.single_subdir
-            && !second.is_empty()
-        {
-            let child_dir = self.base_dir.join(child);
-            if std::fs::symlink_metadata(child_dir.join(second)).is_ok() {
-                return PrefixTarget::StripTop(child_dir);
+    fn compute_targets(&self, top: &OsStr, second_dir: Option<&OsStr>) -> Arc<[PathBuf]> {
+        let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |dev_ino: (u64, u64), path: PathBuf| {
+            if dev_ino != self.out_dev_ino && seen.insert(dev_ino) {
+                roots.push(path);
+            }
+        };
+
+        for src in &self.sources {
+            // 1. Exact top-level match (`base/<top>` existed before extraction).
+            let mut had_exact = false;
+            for child in &src.child_dirs {
+                if child.name.as_os_str() == top {
+                    had_exact = true;
+                    push_unique(child.dev_ino, child.path.clone());
+                }
+            }
+
+            // 2. `base` itself is a renamed bundle root (e.g. `--base
+            //    /Applications/Xcode-beta.app`, where `base/Contents` exists).
+            if !had_exact {
+                let is_direct_root = match second_dir {
+                    Some(second) => !second.is_empty() && src.child_names.contains(second),
+                    None => src.non_hidden_count > src.child_dirs.len(),
+                };
+                if is_direct_root {
+                    push_unique(src.dev_ino, src.dir.clone());
+                }
+            }
+
+            // 3. `base` contains a single non-hidden directory child (handles
+            //    arbitrary renames like `T` -> `renamed-dir`).
+            if src.non_hidden_count == 1 && src.child_dirs.len() == 1 {
+                let child = &src.child_dirs[0];
+                let has_second = second_dir.is_none_or(|s| {
+                    !s.is_empty() && std::fs::symlink_metadata(child.path.join(s)).is_ok()
+                });
+                if has_second {
+                    push_unique(child.dev_ino, child.path.clone());
+                }
+                continue;
+            }
+
+            // 4. Parent directory with multiple entries (e.g. `/Applications`):
+            //    match sibling bundles in the same family (e.g. `Xcode_*.app`,
+            //    `Xcode-beta.app`) newest first, skipping unrelated apps and
+            //    deduplicating symlink aliases by `(dev, ino)`.
+            let mut family: Vec<&ChildDir> = src
+                .child_dirs
+                .iter()
+                .filter(|child| {
+                    child.name.as_os_str() != top
+                        && bundle_family_matches(&child.name, top)
+                        && second_dir.is_none_or(|s| {
+                            !s.is_empty() && std::fs::symlink_metadata(child.path.join(s)).is_ok()
+                        })
+                })
+                .collect();
+            family.sort_by(|a, b| {
+                b.mtime
+                    .cmp(&a.mtime)
+                    .then_with(|| b.is_real_dir.cmp(&a.is_real_dir))
+                    .then_with(|| {
+                        let sa = split_stem_ext(a.name.as_bytes()).0;
+                        let sb = split_stem_ext(b.name.as_bytes()).0;
+                        natural_cmp(sb, sa)
+                    })
+                    .then_with(|| b.name.as_bytes().cmp(a.name.as_bytes()))
+            });
+            for child in family {
+                push_unique(child.dev_ino, child.path.clone());
             }
         }
-        PrefixTarget::Direct
+
+        Arc::from(roots)
     }
 
     fn note_clone_error(&self, err: &io::Error) {
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::ENOTSUP | libc::EXDEV | libc::ENOSYS)
-        ) {
+        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) {
             self.disabled.store(true, Relaxed);
         }
     }
@@ -403,11 +583,16 @@ pub(super) struct StreamClone {
     staged: StagedClone,
     copy: File,
     verified: u64,
+    roots: Arc<[PathBuf]>,
+    next_root: usize,
+    rest: PathBuf,
+    mode: u32,
+    size: u64,
 }
 
 impl StreamClone {
     /// Verify the next streamed piece against the staged clone.
-    pub(super) fn verify_piece(&mut self, bytes: &[u8], scratch: &mut Vec<u8>) -> bool {
+    fn verify_piece(&mut self, bytes: &[u8], scratch: &mut Vec<u8>) -> bool {
         if scratch.len() < VERIFY_BUF_BYTES {
             scratch.resize(VERIFY_BUF_BYTES, 0);
         }
@@ -463,6 +648,11 @@ impl StreamClone {
             staged,
             copy,
             verified,
+            roots,
+            next_root,
+            rest,
+            mode,
+            size,
         } = self;
         let dest = root.join(rel);
         let mut c_buf = Vec::with_capacity(dest.as_os_str().len() + 1);
@@ -476,9 +666,20 @@ impl StreamClone {
                 staged,
                 copy,
                 verified,
+                roots,
+                next_root,
+                rest,
+                mode,
+                size,
             }),
         }
     }
+}
+
+struct CachedPrefix {
+    top: OsString,
+    second_dir: Option<OsString>,
+    roots: Arc<[PathBuf]>,
 }
 
 /// Per-worker incremental cloning state.
@@ -490,6 +691,7 @@ pub(super) struct Worker {
     staging_dir: Option<OwnedFd>,
     seq: u64,
     base: Arc<BaseTree>,
+    cached_prefix: Option<CachedPrefix>,
     path_buf: PathBuf,
     c_buf: Vec<u8>,
     scratch: Vec<u8>,
@@ -503,6 +705,7 @@ impl Worker {
             staging_dir,
             seq: 0,
             base,
+            cached_prefix: None,
             path_buf: PathBuf::with_capacity(512),
             c_buf: Vec::with_capacity(512),
             scratch: Vec::new(),
@@ -518,19 +721,45 @@ impl Worker {
         self.slots.resize_with(len, || None);
     }
 
-    pub(super) fn scratch_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.scratch
+    fn eligible(&self, expected_size: u64) -> bool {
+        expected_size > 0
+            && expected_size >= self.base.min_bytes
+            && self.staging_dir.is_some()
+            && !self.base.disabled.load(Relaxed)
     }
 
-    fn open_candidate(&mut self, rel: &Path, expected_size: u64) -> Option<File> {
-        if expected_size == 0
-            || expected_size < self.base.min_bytes
-            || self.staging_dir.is_none()
-            || self.base.disabled.load(Relaxed)
+    fn resolve_roots<'a>(&mut self, rel: &'a Path) -> (Arc<[PathBuf]>, &'a Path) {
+        let bytes = rel.as_os_str().as_bytes();
+        let Some(slash) = bytes.iter().position(|&b| b == b'/') else {
+            return (self.base.top_level_roots.clone(), rel);
+        };
+        let top = OsStr::from_bytes(&bytes[..slash]);
+        let rest_bytes = &bytes[slash + 1..];
+        let rest = Path::new(OsStr::from_bytes(rest_bytes));
+        let second_dir = rest_bytes
+            .iter()
+            .position(|&b| b == b'/')
+            .map(|i| OsStr::from_bytes(&rest_bytes[..i]));
+
+        if let Some(cached) = &self.cached_prefix
+            && cached.top.as_os_str() == top
+            && cached.second_dir.as_deref() == second_dir
         {
-            return None;
+            return (cached.roots.clone(), rest);
         }
-        self.base.resolve_path(rel, &mut self.path_buf);
+        let roots = self.base.roots_for(top, second_dir);
+        self.cached_prefix = Some(CachedPrefix {
+            top: top.to_os_string(),
+            second_dir: second_dir.map(OsStr::to_os_string),
+            roots: roots.clone(),
+        });
+        (roots, rest)
+    }
+
+    fn open_candidate_in(&mut self, root: &Path, rest: &Path, expected_size: u64) -> Option<File> {
+        self.path_buf.clear();
+        self.path_buf.push(root);
+        self.path_buf.push(rest);
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -539,7 +768,7 @@ impl Worker {
         let meta = file.metadata().ok()?;
         let flags = meta.st_flags();
         if !meta.is_file()
-            || meta.dev() != self.base.base_dev
+            || meta.dev() != self.base.out_dev
             || meta.len() != expected_size
             || flags & !libc::UF_COMPRESSED != 0
         {
@@ -567,15 +796,17 @@ impl Worker {
         if bytes.len() < PRECHECK_MIN_BYTES {
             return true;
         }
-        if self.scratch.len() < 32 << 10 {
-            self.scratch.resize(32 << 10, 0);
+        const TAIL_PROBE: usize = 32 << 10;
+        if self.scratch.len() < TAIL_PROBE {
+            self.scratch.resize(TAIL_PROBE, 0);
         }
-        // 1. Tail 32 KiB (catches Mach-O LC_CODE_SIGNATURE changes immediately).
-        let tail_off = bytes.len() - (32 << 10);
+        // 1. Tail 32 KiB (catches Mach-O LC_CODE_SIGNATURE changes immediately,
+        //    even when the final 4 KiB is signature padding).
+        let tail_off = bytes.len() - TAIL_PROBE;
         if src
-            .read_exact_at(&mut self.scratch[..32 << 10], tail_off as u64)
+            .read_exact_at(&mut self.scratch[..TAIL_PROBE], tail_off as u64)
             .is_err()
-            || self.scratch[..32 << 10] != bytes[tail_off..]
+            || self.scratch[..TAIL_PROBE] != bytes[tail_off..]
         {
             return false;
         }
@@ -651,24 +882,6 @@ impl Worker {
         if self.scratch.len() < VERIFY_BUF_BYTES {
             self.scratch.resize(VERIFY_BUF_BYTES, 0);
         }
-        // For files below `PRECHECK_MIN_BYTES` (> 64 KiB), check the trailing
-        // 32 KiB first so modified Mach-O code signatures fail fast without
-        // decompressing the entire file.
-        if bytes.len() > (64 << 10) && bytes.len() < PRECHECK_MIN_BYTES {
-            let tail_len = 32 << 10;
-            let tail_off = bytes.len() - tail_len;
-            let buf = &mut self.scratch[..tail_len];
-            if copy.read_exact_at(buf, tail_off as u64).is_err() || buf != &bytes[tail_off..] {
-                return false;
-            }
-            for chunk in bytes[..tail_off].chunks(VERIFY_BUF_BYTES) {
-                let buf = &mut self.scratch[..chunk.len()];
-                if copy.read_exact(buf).is_err() || buf != chunk {
-                    return false;
-                }
-            }
-            return true;
-        }
         for chunk in bytes.chunks(VERIFY_BUF_BYTES) {
             let buf = &mut self.scratch[..chunk.len()];
             if copy.read_exact(buf).is_err() || buf != chunk {
@@ -681,23 +894,33 @@ impl Worker {
     /// Pass 1 (outside `IoGate`): stage and fully verify a clone from `--base`.
     /// Returns `true` if encoding should be skipped.
     pub(super) fn prepare(&mut self, i: usize, rel: &Path, mode: u32, bytes: &[u8]) -> bool {
-        let Some(src) = self.open_candidate(rel, bytes.len() as u64) else {
-            return false;
-        };
-        if !self.precheck_slices(&src, bytes) {
+        let size = bytes.len() as u64;
+        if !self.eligible(size) {
             return false;
         }
-        let Some((staged, mut copy)) = self.stage_and_open_verified(&src, bytes.len() as u64, mode)
-        else {
-            return false;
-        };
-        drop(src);
-        if !self.verify_clone_full(&mut copy, bytes) {
-            return false;
+        let (roots, rest) = self.resolve_roots(rel);
+        for root in roots.iter() {
+            if self.base.disabled.load(Relaxed) {
+                return false;
+            }
+            let Some(src) = self.open_candidate_in(root, rest, size) else {
+                continue;
+            };
+            if !self.precheck_slices(&src, bytes) {
+                continue;
+            }
+            let Some((staged, mut copy)) = self.stage_and_open_verified(&src, size, mode) else {
+                continue;
+            };
+            drop(src);
+            if !self.verify_clone_full(&mut copy, bytes) {
+                continue;
+            }
+            drop(copy);
+            self.slots[i] = Some(staged);
+            return true;
         }
-        drop(copy);
-        self.slots[i] = Some(staged);
-        true
+        false
     }
 
     /// Pass 2 (inside `IoGate`): atomically publish a verified clone into
@@ -723,32 +946,158 @@ impl Worker {
         size: u64,
         first_piece: &[u8],
     ) -> Option<StreamClone> {
-        let src = self.open_candidate(rel, size)?;
-        // Quick head probe before calling fclonefileat.
-        let probe_len = first_piece.len().min(4096);
-        if probe_len > 0 {
-            if self.scratch.len() < probe_len {
-                self.scratch.resize(probe_len, 0);
-            }
-            if src
-                .read_exact_at(&mut self.scratch[..probe_len], 0)
-                .is_err()
-                || self.scratch[..probe_len] != first_piece[..probe_len]
-            {
-                return None;
-            }
-        }
-        let (staged, copy) = self.stage_and_open_verified(&src, size, mode)?;
-        drop(src);
-        let mut sc = StreamClone {
-            staged,
-            copy,
-            verified: 0,
-        };
-        if !sc.verify_piece(first_piece, &mut self.scratch) {
+        if !self.eligible(size) {
             return None;
         }
-        Some(sc)
+        let (roots, rest) = self.resolve_roots(rel);
+        let probe_len = first_piece.len().min(4096);
+        for (idx, root) in roots.iter().enumerate() {
+            if self.base.disabled.load(Relaxed) {
+                return None;
+            }
+            let Some(src) = self.open_candidate_in(root, rest, size) else {
+                continue;
+            };
+            // Quick head + piece-tail probe before calling fclonefileat.
+            if probe_len > 0 {
+                if self.scratch.len() < probe_len {
+                    self.scratch.resize(probe_len, 0);
+                }
+                if first_piece.len() > probe_len {
+                    let tail_off = first_piece.len() - probe_len;
+                    if src
+                        .read_exact_at(&mut self.scratch[..probe_len], tail_off as u64)
+                        .is_err()
+                        || self.scratch[..probe_len] != first_piece[tail_off..]
+                    {
+                        continue;
+                    }
+                }
+                if src
+                    .read_exact_at(&mut self.scratch[..probe_len], 0)
+                    .is_err()
+                    || self.scratch[..probe_len] != first_piece[..probe_len]
+                {
+                    continue;
+                }
+            }
+            let Some((staged, copy)) = self.stage_and_open_verified(&src, size, mode) else {
+                continue;
+            };
+            drop(src);
+            let mut sc = StreamClone {
+                staged,
+                copy,
+                verified: 0,
+                roots: roots.clone(),
+                next_root: idx + 1,
+                rest: rest.to_path_buf(),
+                mode,
+                size,
+            };
+            if !sc.verify_piece(first_piece, &mut self.scratch) {
+                continue;
+            }
+            return Some(sc);
+        }
+        None
+    }
+
+    /// Verify the next piece of an active [`StreamClone`]. If the current base
+    /// diverges and additional candidate bases remain, attempts to fail over
+    /// to a subsequent base by verifying both the already-verified prefix
+    /// (against the private staged clone) and `bytes`.
+    pub(super) fn verify_stream_piece(&mut self, sc: &mut StreamClone, bytes: &[u8]) -> bool {
+        if sc.verify_piece(bytes, &mut self.scratch) {
+            return true;
+        }
+        if sc.next_root >= sc.roots.len() {
+            return false;
+        }
+        let roots = sc.roots.clone();
+        let rest = sc.rest.clone();
+        let tail_probe = bytes.len().min(4096);
+        let tail_off = sc.verified + (bytes.len() - tail_probe) as u64;
+        while sc.next_root < roots.len() {
+            if self.base.disabled.load(Relaxed) {
+                return false;
+            }
+            let root = &roots[sc.next_root];
+            sc.next_root += 1;
+            let Some(src) = self.open_candidate_in(root, &rest, sc.size) else {
+                continue;
+            };
+            // Cheap tail + head probe on the diverging piece before staging.
+            if tail_probe > 0 {
+                if self.scratch.len() < tail_probe {
+                    self.scratch.resize(tail_probe, 0);
+                }
+                if src
+                    .read_exact_at(&mut self.scratch[..tail_probe], tail_off)
+                    .is_err()
+                    || self.scratch[..tail_probe] != bytes[bytes.len() - tail_probe..]
+                {
+                    continue;
+                }
+                if bytes.len() > tail_probe
+                    && (src
+                        .read_exact_at(&mut self.scratch[..tail_probe], sc.verified)
+                        .is_err()
+                        || self.scratch[..tail_probe] != bytes[..tail_probe])
+                {
+                    continue;
+                }
+            }
+            let Some((new_staged, mut new_copy)) =
+                self.stage_and_open_verified(&src, sc.size, sc.mode)
+            else {
+                continue;
+            };
+            drop(src);
+
+            // Verify `new_copy[0..sc.verified]` equals our private verified
+            // staged prefix `sc.copy[0..sc.verified]`.
+            if sc.copy.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            if self.scratch.len() < VERIFY_BUF_BYTES * 2 {
+                self.scratch.resize(VERIFY_BUF_BYTES * 2, 0);
+            }
+            let (buf_a, buf_b) = self.scratch.split_at_mut(VERIFY_BUF_BYTES);
+            let mut rem = sc.verified;
+            let mut prefix_ok = true;
+            while rem > 0 {
+                let n = (rem as usize).min(VERIFY_BUF_BYTES);
+                if sc.copy.read_exact(&mut buf_a[..n]).is_err()
+                    || new_copy.read_exact(&mut buf_b[..n]).is_err()
+                    || buf_a[..n] != buf_b[..n]
+                {
+                    prefix_ok = false;
+                    break;
+                }
+                rem -= n as u64;
+            }
+            if !prefix_ok {
+                continue;
+            }
+            // Now `new_copy` is positioned at `sc.verified`; verify `bytes`.
+            let mut piece_ok = true;
+            for chunk in bytes.chunks(VERIFY_BUF_BYTES) {
+                let buf = &mut buf_b[..chunk.len()];
+                if new_copy.read_exact(buf).is_err() || buf != chunk {
+                    piece_ok = false;
+                    break;
+                }
+            }
+            if !piece_ok {
+                continue;
+            }
+            sc.staged = new_staged;
+            sc.copy = new_copy;
+            sc.verified += bytes.len() as u64;
+            return true;
+        }
+        false
     }
 }
 
@@ -788,7 +1137,7 @@ mod tests {
 
         // Point `--base` directly at the renamed bundle (`Xcode-beta.app`).
         let bt = Arc::new(
-            BaseTree::new(&base_root.join("Xcode-beta.app"), &out_root, None)
+            BaseTree::new(&[base_root.join("Xcode-beta.app")], &out_root, None)
                 .unwrap()
                 .unwrap(),
         );
@@ -823,7 +1172,7 @@ mod tests {
         fs::write(base_parent.join("Xcode-beta.app/Contents/data.bin"), &data).unwrap();
 
         let bt = Arc::new(
-            BaseTree::new(&base_parent, &out_root, None)
+            BaseTree::new(&[base_parent], &out_root, None)
                 .unwrap()
                 .unwrap(),
         );
@@ -875,7 +1224,11 @@ mod tests {
         let small = make_payload(64 << 10);
         fs::write(base_root.join("App/Contents/small.bin"), &small).unwrap();
 
-        let bt = Arc::new(BaseTree::new(&base_root, &out_root, None).unwrap().unwrap());
+        let bt = Arc::new(
+            BaseTree::new(&[base_root], &out_root, None)
+                .unwrap()
+                .unwrap(),
+        );
         let mut worker = Worker::new(bt.clone());
         worker.begin_batch(4);
         assert!(!worker.prepare(0, Path::new("App/Contents/mid.bin"), 0o644, &data));
@@ -915,16 +1268,24 @@ mod tests {
         let rel = Path::new("App/comp.txt");
 
         // `--no-compress` (`None`) must NOT clone a compressed base file.
-        let bt_none = Arc::new(BaseTree::new(&base_root, &out_root, None).unwrap().unwrap());
+        let bt_none = Arc::new(
+            BaseTree::new(std::slice::from_ref(&base_root), &out_root, None)
+                .unwrap()
+                .unwrap(),
+        );
         let mut w_none = Worker::new(bt_none);
         w_none.begin_batch(1);
         assert!(!w_none.prepare(0, rel, 0o644, &data));
 
         // Explicit mismatched codec (`Lzbitmap`) must NOT clone an LZFSE file.
         let bt_lzb = Arc::new(
-            BaseTree::new(&base_root, &out_root, Some(CompressAlgo::Lzbitmap))
-                .unwrap()
-                .unwrap(),
+            BaseTree::new(
+                std::slice::from_ref(&base_root),
+                &out_root,
+                Some(CompressAlgo::Lzbitmap),
+            )
+            .unwrap()
+            .unwrap(),
         );
         let mut w_lzb = Worker::new(bt_lzb);
         w_lzb.begin_batch(1);
@@ -938,7 +1299,7 @@ mod tests {
             let sub_out = out_root.join(format!("run{i}"));
             fs::create_dir_all(&sub_out).unwrap();
             let bt = Arc::new(
-                BaseTree::new(&base_root, &sub_out, Some(algo))
+                BaseTree::new(std::slice::from_ref(&base_root), &sub_out, Some(algo))
                     .unwrap()
                     .unwrap(),
             );
@@ -971,7 +1332,11 @@ mod tests {
         full.extend_from_slice(&p2);
         fs::write(base_root.join("App/big.bin"), &full).unwrap();
 
-        let bt = Arc::new(BaseTree::new(&base_root, &out_root, None).unwrap().unwrap());
+        let bt = Arc::new(
+            BaseTree::new(&[base_root], &out_root, None)
+                .unwrap()
+                .unwrap(),
+        );
         let mut worker = Worker::new(bt.clone());
 
         // Case 1: full match -> publish.
@@ -979,7 +1344,7 @@ mod tests {
         let mut sc = worker
             .begin_stream(rel, 0o644, full.len() as u64, &p1)
             .expect("begin_stream should match prefix");
-        assert!(sc.verify_piece(&p2, worker.scratch_mut()));
+        assert!(worker.verify_stream_piece(&mut sc, &p2));
         assert_eq!(sc.verified_bytes(), full.len() as u64);
         assert!(sc.publish(worker.base(), &out_root, rel).is_ok());
         assert_eq!(bt.cloned.load(Relaxed), 1);
@@ -991,7 +1356,7 @@ mod tests {
         let mut sc2 = worker
             .begin_stream(rel, 0o644, full.len() as u64, &p1)
             .expect("begin_stream should match prefix");
-        assert!(!sc2.verify_piece(&p2_diff, worker.scratch_mut()));
+        assert!(!worker.verify_stream_piece(&mut sc2, &p2_diff));
         let mut replayed = Vec::new();
         let mut scratch = Vec::new();
         sc2.replay_prefix(&mut scratch, |chunk| {
@@ -1001,6 +1366,164 @@ mod tests {
         .unwrap();
         drop(sc2);
         assert_eq!(replayed, p1);
+        assert!(staging_is_empty(&bt));
+    }
+
+    #[test]
+    fn bundle_family_and_natural_order_helpers() {
+        for (cand, top, want) in [
+            ("Xcode.app", "Xcode.app", true),
+            ("Xcode-beta.app", "Xcode.app", true),
+            ("Xcode_26.5.app", "Xcode.app", true),
+            ("Xcode 26.app", "Xcode.app", true),
+            ("Xcode16.app", "Xcode.app", true),
+            ("Xcode.app", "Xcode-beta.app", true),
+            ("Xcode_26.6.app", "Xcode-beta.app", true),
+            ("XcodeHelper.app", "Xcode.app", false),
+            ("Safari.app", "Xcode.app", false),
+            ("Xcode_26.5", "Xcode.app", false),
+            ("T-v2", "T", true),
+            ("T_old", "T", true),
+            ("Tools", "T", false),
+        ] {
+            assert_eq!(
+                bundle_family_matches(OsStr::new(cand), OsStr::new(top)),
+                want,
+                "{cand} vs {top}"
+            );
+        }
+
+        assert_eq!(
+            natural_cmp(b"Xcode_26.10", b"Xcode_26.9"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            natural_cmp(b"Xcode_26.4.1", b"Xcode_26.4"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            natural_cmp(b"Xcode_27.3_beta_2", b"Xcode_27.3_beta_1"),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn searches_multiple_bases_in_order_and_falls_back_on_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b1 = tmp.path().join("Xcode_26.5.app");
+        let b2 = tmp.path().join("Xcode_26.4.app");
+        let out_root = tmp.path().join("out");
+        fs::create_dir_all(b1.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(b2.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(&out_root).unwrap();
+
+        let data_a = make_payload(160 << 10);
+        let mut data_b = make_payload(180 << 10);
+        data_b[0] ^= 0x11;
+        let mut bad_b = data_b.clone();
+        bad_b[100 << 10] ^= 0xff; // same size, mismatched body in first base
+
+        // `a.bin` exists only in b1; `b.bin` is modified in b1 and matches b2;
+        // `stream.bin` has matching prefix only in b2.
+        fs::write(b1.join("Contents/MacOS/a.bin"), &data_a).unwrap();
+        fs::write(b1.join("Contents/MacOS/b.bin"), &bad_b).unwrap();
+        fs::write(b2.join("Contents/MacOS/b.bin"), &data_b).unwrap();
+
+        let p1 = make_payload(100 << 10);
+        let p2 = make_payload(100 << 10);
+        let mut full = Vec::with_capacity(p1.len() + p2.len());
+        full.extend_from_slice(&p1);
+        full.extend_from_slice(&p2);
+        let mut bad_full = full.clone();
+        bad_full[80 << 10] ^= 0xaa; // same head 4 KiB, diverges in piece 1
+        fs::write(b1.join("Contents/MacOS/stream.bin"), &bad_full).unwrap();
+        fs::write(b2.join("Contents/MacOS/stream.bin"), &full).unwrap();
+
+        // `stream_tail.bin` matches piece 1 in b1, diverges in piece 2, and
+        // fails over to b2 cleanly.
+        let mut bad_tail = full.clone();
+        *bad_tail.last_mut().unwrap() ^= 0xff;
+        fs::write(b1.join("Contents/MacOS/stream_tail.bin"), &bad_tail).unwrap();
+        fs::write(b2.join("Contents/MacOS/stream_tail.bin"), &full).unwrap();
+
+        let bt = Arc::new(BaseTree::new(&[b1, b2], &out_root, None).unwrap().unwrap());
+        let mut worker = Worker::new(bt.clone());
+        worker.begin_batch(2);
+        let rel_a = Path::new("Xcode.app/Contents/MacOS/a.bin");
+        let rel_b = Path::new("Xcode.app/Contents/MacOS/b.bin");
+        assert!(worker.prepare(0, rel_a, 0o644, &data_a));
+        assert!(worker.prepare(1, rel_b, 0o644, &data_b));
+        assert!(worker.try_publish(0, &out_root, rel_a));
+        assert!(worker.try_publish(1, &out_root, rel_b));
+
+        let rel_s = Path::new("Xcode.app/Contents/MacOS/stream.bin");
+        let mut sc = worker
+            .begin_stream(rel_s, 0o644, full.len() as u64, &p1)
+            .expect("should fall back to second base for stream");
+        assert!(worker.verify_stream_piece(&mut sc, &p2));
+        assert!(sc.publish(worker.base(), &out_root, rel_s).is_ok());
+
+        let rel_st = Path::new("Xcode.app/Contents/MacOS/stream_tail.bin");
+        let mut sc_tail = worker
+            .begin_stream(rel_st, 0o644, full.len() as u64, &p1)
+            .expect("piece 1 matches b1");
+        assert!(worker.verify_stream_piece(&mut sc_tail, &p2));
+        assert!(sc_tail.publish(worker.base(), &out_root, rel_st).is_ok());
+
+        assert_eq!(bt.cloned.load(Relaxed), 4);
+        assert_eq!(fs::read(out_root.join(rel_a)).unwrap(), data_a);
+        assert_eq!(fs::read(out_root.join(rel_b)).unwrap(), data_b);
+        assert_eq!(fs::read(out_root.join(rel_s)).unwrap(), full);
+        assert_eq!(fs::read(out_root.join(rel_st)).unwrap(), full);
+        assert!(staging_is_empty(&bt));
+    }
+
+    #[test]
+    fn scans_applications_style_parent_dedups_symlinks_and_ignores_output_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("Applications");
+        fs::create_dir_all(apps.join("Xcode_26.5.app/Contents")).unwrap();
+        fs::create_dir_all(apps.join("Xcode_26.4.app/Contents")).unwrap();
+        fs::create_dir_all(apps.join("Safari.app/Contents")).unwrap();
+        // Symlink alias like GitHub Actions runners create (`Xcode_26.5.0.app`).
+        symlink(apps.join("Xcode_26.5.app"), apps.join("Xcode_26.5.0.app")).unwrap();
+
+        let data_5 = make_payload(160 << 10);
+        let mut data_4 = make_payload(160 << 10);
+        data_4[0] ^= 0x77;
+        let safari_data = make_payload(160 << 10);
+        fs::write(apps.join("Xcode_26.5.app/Contents/only5.bin"), &data_5).unwrap();
+        fs::write(apps.join("Xcode_26.4.app/Contents/only4.bin"), &data_4).unwrap();
+        fs::write(apps.join("Safari.app/Contents/safari.bin"), &safari_data).unwrap();
+
+        // Extract directly INTO `apps` while passing `--base apps`:
+        // snapshot happens before `apps/Xcode.app` is created.
+        let bt = Arc::new(
+            BaseTree::new(std::slice::from_ref(&apps), &apps, None)
+                .unwrap()
+                .unwrap(),
+        );
+        // Simulate extractor creating the new output bundle `apps/Xcode.app`.
+        fs::create_dir_all(apps.join("Xcode.app/Contents")).unwrap();
+
+        let roots = bt.roots_for(OsStr::new("Xcode.app"), Some(OsStr::new("Contents")));
+        // Exactly the 2 distinct Xcode bundles — symlink deduplicated, Safari and
+        // newly-created `Xcode.app` excluded.
+        assert_eq!(roots.len(), 2, "roots = {roots:?}");
+        assert!(!roots.iter().any(|p| p.ends_with("Safari.app")));
+        assert!(!roots.iter().any(|p| p.ends_with("Xcode.app")));
+
+        let mut worker = Worker::new(bt.clone());
+        worker.begin_batch(3);
+        let rel5 = Path::new("Xcode.app/Contents/only5.bin");
+        let rel4 = Path::new("Xcode.app/Contents/only4.bin");
+        let rel_safari = Path::new("Xcode.app/Contents/safari.bin");
+        assert!(worker.prepare(0, rel5, 0o644, &data_5));
+        assert!(worker.prepare(1, rel4, 0o644, &data_4));
+        assert!(!worker.prepare(2, rel_safari, 0o644, &safari_data));
+        assert!(worker.try_publish(0, &apps, rel5));
+        assert!(worker.try_publish(1, &apps, rel4));
+        assert_eq!(bt.cloned.load(Relaxed), 2);
         assert!(staging_is_empty(&bt));
     }
 }

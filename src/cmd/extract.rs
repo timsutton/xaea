@@ -87,7 +87,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
             "compress_algo": st.compress_algo.map(CompressAlgo::name),
             "seconds": secs, "mib_per_s": rate,
         });
-        let show_cloned = args.dedup || args.base.is_some();
+        let show_cloned = args.dedup || !args.base.is_empty();
         if show_cloned {
             summary["cloned"] = st.cloned.into();
         }
@@ -97,7 +97,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
             Some(algo) => format!(", {}", algo.name()),
             None => String::new(),
         };
-        let clone_note = if (args.dedup || args.base.is_some()) && !args.dry_run {
+        let clone_note = if (args.dedup || !args.base.is_empty()) && !args.dry_run {
             format!(", {} cloned", st.cloned)
         } else {
             String::new()

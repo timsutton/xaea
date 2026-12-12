@@ -211,6 +211,76 @@ fn base_clones_unchanged_handles_rename_and_tampered_base() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(6));
 
+    // 6. Repeatable `--base`: first base has `big.bin` tampered, second base
+    // has `readonly-big.txt` removed — together both files >= 128 KiB clone.
+    let (base2_dir, base2_out, _) = extract_fidelity("base-src-2", &["--compress-algo=lzfse"]);
+    let b2_tree = base2_out.join("T-v2");
+    fs::rename(base2_out.join("T"), &b2_tree).unwrap();
+    fs::remove_file(b2_tree.join("readonly-big.txt")).unwrap();
+
+    let (dir_multi, _, stats_multi) = extract_fidelity(
+        "base-multi",
+        &[
+            "--base",
+            renamed.to_str().unwrap(),
+            "--base",
+            b2_tree.to_str().unwrap(),
+            "--compress-algo=lzfse",
+        ],
+    );
+    assert_eq!(stats_multi["verified"], true);
+    assert_eq!(stats_multi["cloned"], 2);
+    fs::remove_dir_all(dir_multi).unwrap();
+
+    // 7. Extracting directly into a `--base` parent dir containing multiple
+    // sibling bundles (`T-old`, `T-v2`, a symlink alias, and an unrelated dir)
+    // clones across both sibling bundles without colliding with the new `T/`.
+    let apps_dir = tmpdir("base-apps");
+    fs::rename(&renamed, apps_dir.join("T-old")).unwrap();
+    fs::rename(&b2_tree, apps_dir.join("T-v2")).unwrap();
+    std::os::unix::fs::symlink(apps_dir.join("T-v2"), apps_dir.join("T-v2-alias")).unwrap();
+    fs::create_dir_all(apps_dir.join("Other")).unwrap();
+    let run_apps = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(&apps_dir)
+        .args([
+            "--base",
+            apps_dir.to_str().unwrap(),
+            "--compress-algo=lzfse",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_apps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_apps.stderr)
+    );
+    let stats_apps: Value = serde_json::from_slice(&run_apps.stdout).unwrap();
+    assert_eq!(stats_apps["verified"], true);
+    assert_eq!(stats_apps["cloned"], 2);
+    assert!(apps_dir.join("T/big.bin").is_file());
+    assert!(apps_dir.join("T/readonly-big.txt").is_file());
+
+    // 8. `--dry-run` validates every repeated `--base` directory.
+    let bad_dry = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(dry_dir.join("out3"))
+        .args([
+            "--base",
+            apps_dir.to_str().unwrap(),
+            "--base",
+            missing.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_dry.status.code(), Some(6));
+
+    fs::remove_dir_all(apps_dir).unwrap();
+    fs::remove_dir_all(base2_dir).unwrap();
     fs::remove_dir_all(dry_dir).unwrap();
     fs::remove_dir_all(base_dir).unwrap();
 }
