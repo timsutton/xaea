@@ -1308,6 +1308,52 @@ On the M4 Pro (14 cores), two default LZBITMAP pairs used
 Mean peak RSS fell 14%, from 3.44 to 2.97 GiB. Both machines ran builds
 based on `de9bc47` before the opt-in `--dedup` change.
 
+## APFS clone staging and scheduling with `--dedup`
+
+After #168 and #169, we tested changes to clone handling on `9473586` with
+the Xcode 27.3 RC, release builds, full verification and LZBITMAP. Each run
+used a fresh native APFS output directory. Times are CLI seconds excluding
+startup. The single-run variants are exploratory, with repeated baselines
+to show the noise. On both machines we waited for other work, including
+`fseventsd` activity from previous extractions, to settle between runs.
+
+| Variant | M4 Max (16 cores) | M4 Pro (14 cores) |
+|---|---:|---:|
+| Stock `--dedup` | 8.35, 8.34, 8.81 | 10.19, 10.61 |
+| One private staging directory per worker | 8.56 | — |
+| Verify staged clones outside the I/O gate | 8.04, 8.30 | 10.24 |
+| Prefer likely duplicates for deferred writes | 8.26 | — |
+| Reuse one staging name per private worker directory | 8.59 | 10.84 |
+| Reuse name and verify outside the gate | 8.16 | 10.79 |
+| Reuse name, verify outside the gate and prefer duplicates | 8.34 | 11.01 |
+
+The verified clone path costs more than the earlier `clonefile` prototype.
+For context, the same M4 Pro-built binary took 6.43 s without and 7.89 s
+with `--dedup` on M4 Max, and 8.40 s without and 10.19 s with it on M4 Pro.
+The M4 Max column above uses builds compiled on that machine. Three
+observations informed the decision to keep the existing implementation.
+
+- Sharing the staging directory showed no clear penalty. Reusing a name
+  still used exclusive clone creation, private staging, full verification
+  and no-clobber publication.
+- Releasing the gate between staging and publication looked promising on
+  M4 Max, but it cost 29.15–29.74 system CPU seconds versus 26.97–27.23
+  stock. M4 Pro rose from 28.48–29.75 to 32.37 system CPU seconds with
+  elapsed time inside the baseline range.
+- A scheduling hint based on mode, length and the first and last 16 bytes
+  deferred 48,000 predicted matches. Full SHA-256 indexing and byte checks
+  still decided each clone. All three changes together produced about
+  67,000 clones and used 3.53 GiB peak RSS on both machines versus about
+  3.7 GiB stock. There was no consistent improvement in elapsed time.
+
+A recursive comparison of the combined prototype with default output on
+M4 Pro matched all paths, bytes, link targets, modes and flags, and
+`codesign --verify --deep --strict` passed. In an untimed space check on
+a separate APFS disk image, the default extraction consumed 4,135,144 KiB
+of free space. The combined build cloned 67,099 files and used 3,722,264 KiB,
+saving 403 MiB (10%). These are volume free-space deltas, since `du` counts
+shared blocks for each file.
+
 ## Re-measuring
 
 ```sh
