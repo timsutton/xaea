@@ -266,6 +266,26 @@ jobs:
           xattr -p com.apple.quarantine "$APP"
           spctl --assess --type execute -vv "$APP"
           codesign --verify --deep --strict "$APP"
+      # LaunchServices enforces Gatekeeper on the quarantined bundle at first
+      # launch. Open it hidden and in the background (-g -j) and require the
+      # main executable to appear; a Gatekeeper rejection leaves it unlaunched.
+      - name: Launch quarantined app
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          EXE="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
+          open -g -j -n "$APP"
+          for _ in $(seq 1 60); do
+            if pgrep -f "$EXE" >/dev/null; then
+              echo "launched: $EXE"
+              pkill -f "$EXE" || true
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::App did not launch within 60s (Gatekeeper rejection?)"
+          log show --last 2m --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent"' | tail -50 || true
+          exit 1
 
   # cargo audit deferred to a follow-up PR: decide policy for the two
   # verify-only-inapplicable timing advisories (rsa RUSTSEC-2023-0071,
