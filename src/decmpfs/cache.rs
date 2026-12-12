@@ -103,7 +103,14 @@ pub(super) struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    pub(super) fn reuse(&self, src: &[u8], out: &mut Vec<u8>) -> bool {
+    pub(super) fn reuse(
+        &self,
+        src: &[u8],
+        out: &mut Vec<u8>,
+        decoded: &mut Vec<u8>,
+        scratch: &mut [u8],
+    ) -> bool {
+        debug_assert!(src.len() <= CHUNK);
         let start = out.len();
         {
             let shard = self.shard.lock().unwrap();
@@ -112,10 +119,14 @@ impl Candidate<'_> {
             };
             out.extend_from_slice(data);
         }
+        // Lazily allocate a reusable decode buffer once per worker.
         // One extra byte distinguishes a longer stream with a matching prefix
         // from an exact fit even when the decoder truncates to its output size.
-        let mut decoded = [0; CHUNK + 1];
-        if decode_buf(self.algo, &mut decoded, &out[start..]) == src.len()
+        let need = src.len() + 1;
+        if decoded.len() < need {
+            decoded.resize(CHUNK + 1, 0);
+        }
+        if decode_buf(self.algo, &mut decoded[..need], &out[start..], scratch) == src.len()
             && &decoded[..src.len()] == src
         {
             return true;
@@ -168,7 +179,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn fingerprint_collision_cannot_substitute_content() {
-        use super::super::Encoder;
+        use super::super::{Encoder, scratch_size};
         use std::sync::Arc;
 
         for algo in [CompressAlgo::Lzbitmap, CompressAlgo::Lzfse] {
@@ -179,16 +190,19 @@ mod tests {
             assert!(encoder.push(&data).unwrap());
 
             let mut out = vec![42];
+            let mut decoded = Vec::new();
+            let mut scratch = vec![0; scratch_size(algo).max(1)];
             let candidate = cache.candidate(&data).unwrap();
-            assert!(candidate.reuse(&data, &mut out));
+            assert!(candidate.reuse(&data, &mut out, &mut decoded, &mut scratch));
             assert_eq!(&out[1..], &encoder.rsrc[8..]);
+            assert_eq!(decoded.len(), CHUNK + 1);
             // A shorter input with an identical prefix must also miss.
             let saved = out.clone();
-            assert!(!candidate.reuse(&data[..CHUNK - 1], &mut out));
+            assert!(!candidate.reuse(&data[..CHUNK - 1], &mut out, &mut decoded, &mut scratch));
             data[25] = b'b'; // outside all sampled words
             let collision = cache.candidate(&data).unwrap();
             assert_eq!(candidate.key, collision.key);
-            assert!(!collision.reuse(&data, &mut out));
+            assert!(!collision.reuse(&data, &mut out, &mut decoded, &mut scratch));
             assert_eq!(out, saved);
 
             // A second worker mixes a hit, a collision and a partial chunk.
