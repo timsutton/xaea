@@ -73,6 +73,23 @@ pub fn mac(key: &[u8], data: &[u8], salt: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
+/// Constant-time equality for MAC verification (CWE-208).
+///
+/// CommonCrypto's contract (CommonHMAC.h) requires MACs be compared with
+/// `timingsafe_bcmp`: `==` on byte arrays has early-exit memcmp semantics,
+/// leaking through timing how many leading bytes matched. The branchless
+/// XOR-OR loop costs ~0.5 ns per 32 bytes — negligible next to the
+/// HMAC-SHA256 it guards, which runs once per segment after hashing the
+/// whole segment.
+#[inline]
+pub fn mac_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
 /// Main key. For profile 0 the IKM is the 32-byte value from the public-key
 /// section and the info includes bytes 4..8 of the file header.
 /// Info string: "AEA_AMK" + file header bytes 4..8 + (if the profile signs)
@@ -161,5 +178,20 @@ mod tests {
         let expect: [u8; 32] = m.finalize().into_bytes().into();
         assert_eq!(mac(&k, d, s), expect);
         assert_ne!(mac(&k, d, b""), mac(&k, d, s));
+    }
+
+    #[test]
+    fn mac_eq_matches_equality_and_catches_single_bit_flips() {
+        let a = [0xa5u8; 32];
+        assert!(mac_eq(&a, &a));
+        // A single-bit flip anywhere — first, middle, last byte — must fail.
+        for byte in [0usize, 16, 31] {
+            let mut b = a;
+            b[byte] ^= 1;
+            assert!(
+                !mac_eq(&a, &b),
+                "bit flip at byte {byte} must not compare equal"
+            );
+        }
     }
 }

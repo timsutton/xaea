@@ -462,11 +462,12 @@ impl<'a> Envelope<'a> {
         let first_chmac = mac_at(self.file, self.chmac_off);
         let mut salt = first_chmac.to_vec();
         salt.extend_from_slice(&self.file[self.auth_start..self.auth_end]);
-        let root_ok = kdf::mac(
+        let root_mac = kdf::mac(
             &root_key,
             &self.file[self.root_off..self.root_off + ROOT_HEADER_LEN],
             &salt,
-        ) == *mac_at(self.file, self.rootmac_off);
+        );
+        let root_ok = kdf::mac_eq(&root_mac, mac_at(self.file, self.rootmac_off));
 
         // Cluster header MACs: salt is "the remaining part of the cluster header".
         // Empirically verified on Xcode 27.3 b2 (all three clusters):
@@ -484,7 +485,7 @@ impl<'a> Envelope<'a> {
             };
             let seghdrs = &self.file[c.seghdrs_off..c.seghdrs_off + cap * seg_hdr_len];
             let salt = &self.file[c.nextchmac_off..c.seghmacs_off + cap * MAC_LEN];
-            if kdf::mac(&chek, seghdrs, salt) == *stored {
+            if kdf::mac_eq(&kdf::mac(&chek, seghdrs, salt), stored) {
                 any_matched = true;
             } else {
                 clusters_ok = false;
@@ -518,7 +519,11 @@ impl<'a> Envelope<'a> {
                 .filter(|sg| {
                     let local = sg.index - sg.cluster * spc;
                     let segkey = kdf::segment_key(&ckeys[sg.cluster as usize], local);
-                    kdf::mac(&segkey, sg.data, b"") != *sg.mac
+                    // Always exactly MAC_LEN bytes (Segment.mac comes from
+                    // mac_at, validated by Envelope::parse).
+                    let stored: &[u8; MAC_LEN] =
+                        sg.mac.try_into().expect("segment MAC is MAC_LEN bytes");
+                    !kdf::mac_eq(&kdf::mac(&segkey, sg.data, b""), stored)
                 })
                 .map(|sg| sg.index)
                 .collect::<Vec<_>>()

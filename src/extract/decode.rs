@@ -61,7 +61,7 @@ fn verify_mac(data: &[u8], sg: &SegInfo, ckeys: Option<&[Key]>, index: usize) ->
         let segkey = kdf::segment_key(&ckeys[sg.cluster as usize], sg.local);
         let got = prof::time(C::DMac, || kdf::mac(&segkey, data, b""));
         ensure!(
-            got == want,
+            kdf::mac_eq(&got, &want),
             "segment MAC mismatch for segment {index} (corrupt or tampered archive)"
         );
     }
