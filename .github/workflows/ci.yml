@@ -251,8 +251,21 @@ jobs:
           [[ -n "$APP" ]] || { echo "::error::No .app in extracted tree"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
           codesign --verify --deep --strict --verbose=2 "$APP"
+      - name: Designated requirement (signed by Apple)
+        run: codesign --verify --deep --strict -R='anchor apple' "$APP"
       - name: Gatekeeper assessment (spctl)
-        run: spctl --assess --type execute --verbose=4 "$APP"
+        run: spctl --assess --type execute -vv "$APP"
+      # Mimic a downloaded app by tagging the bundle with a quarantine
+      # attribute, then re-assess and re-verify. Only the bundle root is
+      # tagged (as a browser/curl download would); the attribute must not
+      # break the seal or the Gatekeeper verdict.
+      - name: Quarantined assessment
+        run: |
+          set -euo pipefail
+          xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");xaea-ci;" "$APP"
+          xattr -p com.apple.quarantine "$APP"
+          spctl --assess --type execute -vv "$APP"
+          codesign --verify --deep --strict "$APP"
 
   # cargo audit deferred to a follow-up PR: decide policy for the two
   # verify-only-inapplicable timing advisories (rsa RUSTSEC-2023-0071,
