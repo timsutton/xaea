@@ -136,7 +136,7 @@ impl CompressAlgo {
 /// After this many input bytes, give up on a file that has saved < 2%:
 /// archives, images and the large `.pkg` payloads never get better, and
 /// encoding them only to decode them again is wasted CPU.
-const GIVE_UP_AFTER: u64 = 2 << 20;
+pub(crate) const GIVE_UP_AFTER: u64 = 2 << 20;
 
 #[cfg(target_os = "macos")]
 mod ffi {
@@ -369,6 +369,17 @@ pub enum ArenaPrepared {
     Plain,
 }
 
+/// Compressed output for a contiguous run of 64 KiB chunks encoded out-of-band
+/// by a worker thread and later appended in order into an [`Encoder`].
+pub struct EncodedStripe {
+    /// Byte length of each encoded chunk in `data`.
+    pub chunk_lens: Vec<u32>,
+    /// Concatenated encoded chunk payloads (compressed bytes or `0xFF` + raw).
+    pub data: Vec<u8>,
+    /// Total uncompressed bytes covered by this stripe.
+    pub raw_bytes: usize,
+}
+
 /// Streaming per-file encoder. One per writer thread, reused across files:
 /// `begin`, any number of `push`es in file order, then `finish` (or
 /// `spill` part-way). Holds one file's compressed bytes in memory, which
@@ -482,26 +493,23 @@ impl Encoder {
         (self.size - (i * CHUNK) as u64).min(CHUNK as u64) as usize
     }
 
-    fn encode_chunk(&mut self, src: &[u8]) {
-        let i = self.next_chunk;
-        let start = self.rsrc.len();
-        self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(start as u32).to_le_bytes());
+    fn encode_one_chunk(&mut self, src: &[u8], dst: &mut Vec<u8>) {
+        let start = dst.len();
         // Reserve `src.len() + 1` up front so neither a cache-hit copy under
         // the shard mutex, an encoded chunk, nor the raw fallback (1 + len)
         // needs to zero-fill or reallocate.
-        self.rsrc.reserve(src.len() + 1);
+        dst.reserve(src.len() + 1);
         let candidate = self.cache.as_ref().and_then(|cache| cache.candidate(src));
         if candidate
             .as_ref()
-            .is_some_and(|c| c.reuse(src, &mut self.rsrc, &mut self.decode_buf, &mut self.scratch))
+            .is_some_and(|c| c.reuse(src, dst, &mut self.decode_buf, &mut self.scratch))
         {
-            self.next_chunk += 1;
             return;
         }
         // Only an encoding shorter than the input is worth keeping, so
         // offer exactly `src.len()` bytes of room: libcompression returns 0
         // when the stream doesn't fit, and the raw form (1 + len) wins.
-        let spare = self.rsrc.spare_capacity_mut();
+        let spare = dst.spare_capacity_mut();
         // SAFETY: `reserve(src.len() + 1)` guarantees `spare.len() >= src.len()`.
         // `compression_encode_buffer` writes at most `src.len()` bytes and
         // returns the initialized byte count (or 0 on overflow).
@@ -515,17 +523,112 @@ impl Encoder {
             )
         };
         if n == 0 {
-            self.rsrc.push(RAW_MARK);
-            self.rsrc.extend_from_slice(src);
+            dst.push(RAW_MARK);
+            dst.extend_from_slice(src);
         } else {
             assert!(n <= src.len(), "decmpfs encoder overran output buffer");
             // SAFETY: `encode_raw` initialized `n` bytes starting at `start`.
-            unsafe { self.rsrc.set_len(start + n) };
+            unsafe { dst.set_len(start + n) };
             if let Some(c) = candidate {
-                c.remember(src.len(), &self.rsrc[start..]);
+                c.remember(src.len(), &dst[start..]);
             }
         }
+    }
+
+    fn encode_chunk(&mut self, src: &[u8]) {
+        let i = self.next_chunk;
+        let start = self.rsrc.len();
+        self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(start as u32).to_le_bytes());
+        // Split borrow: `encode_one_chunk` only needs `&mut self` without `self.rsrc`,
+        // so temporarily move `rsrc` out (zero allocation) and put it back.
+        let mut rsrc = std::mem::take(&mut self.rsrc);
+        self.encode_one_chunk(src, &mut rsrc);
+        self.rsrc = rsrc;
         self.next_chunk += 1;
+    }
+
+    /// Encode a contiguous chunk-aligned slice of complete 64 KiB chunks (plus
+    /// an optional shorter final chunk) directly into `self.rsrc` with zero
+    /// intermediate buffer or copy.
+    pub fn encode_stripe_direct(&mut self, src: &[u8]) -> Result<()> {
+        ensure!(
+            self.stage.is_empty(),
+            "cannot encode stripe directly while partial chunk is staged"
+        );
+        ensure!(
+            self.fed + src.len() as u64 <= self.size,
+            "file data overruns its declared size {}",
+            self.size
+        );
+        let nchunks = src.len().div_ceil(CHUNK);
+        ensure!(
+            self.next_chunk + nchunks <= self.nchunks,
+            "stripe chunk count overruns declared chunks {}",
+            self.nchunks
+        );
+        for chunk in src.chunks(CHUNK) {
+            ensure!(
+                self.rsrc.len() <= u32::MAX as usize,
+                "resource fork offset overflow ({} bytes)",
+                self.rsrc.len()
+            );
+            self.encode_chunk(chunk);
+        }
+        self.fed += src.len() as u64;
+        Ok(())
+    }
+
+    /// Encode a contiguous chunk-aligned slice of complete 64 KiB chunks (plus
+    /// an optional shorter final chunk) into a standalone [`EncodedStripe`].
+    /// Uses this encoder's scratch buffer and shared [`ChunkCache`] without
+    /// touching its per-file streaming state (`rsrc`, `stage`, `fed`).
+    pub fn encode_stripe(&mut self, src: &[u8]) -> EncodedStripe {
+        let nchunks = src.len().div_ceil(CHUNK);
+        let mut chunk_lens = Vec::with_capacity(nchunks);
+        let mut data = Vec::with_capacity(src.len() / 2 + 1024);
+        for chunk in src.chunks(CHUNK) {
+            let before = data.len();
+            self.encode_one_chunk(chunk, &mut data);
+            chunk_lens.push((data.len() - before) as u32);
+        }
+        EncodedStripe {
+            chunk_lens,
+            data,
+            raw_bytes: src.len(),
+        }
+    }
+
+    /// Append a previously encoded [`EncodedStripe`] in chunk order to this
+    /// file's in-progress resource fork.
+    pub fn append_stripe(&mut self, stripe: &EncodedStripe) -> Result<()> {
+        ensure!(
+            self.stage.is_empty(),
+            "cannot append stripe while partial chunk is staged"
+        );
+        ensure!(
+            self.fed + stripe.raw_bytes as u64 <= self.size,
+            "file data overruns its declared size {}",
+            self.size
+        );
+        ensure!(
+            self.next_chunk + stripe.chunk_lens.len() <= self.nchunks,
+            "stripe chunk count overruns declared chunks {}",
+            self.nchunks
+        );
+        let mut off = self.rsrc.len();
+        for &clen in &stripe.chunk_lens {
+            ensure!(
+                off <= u32::MAX as usize,
+                "resource fork offset overflow ({off} bytes)"
+            );
+            let i = self.next_chunk;
+            self.rsrc[i * 4..i * 4 + 4].copy_from_slice(&(off as u32).to_le_bytes());
+            off += clen as usize;
+            self.next_chunk += 1;
+        }
+        self.rsrc.extend_from_slice(&stripe.data);
+        self.fed += stripe.raw_bytes as u64;
+        Ok(())
     }
 
     /// Encode a single-piece file directly into `arena` so an entire batch can
@@ -1086,5 +1189,62 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn stripe_encode_and_direct_match_sequential() {
+        let dir = tempfile::tempdir().unwrap();
+        // Mix compressible text, incompressible noise chunks, and a short tail.
+        let mut body = text(GIVE_UP_AFTER as usize + CHUNK * 9);
+        body.extend(noise(CHUNK * 2, 77));
+        body.extend(text(CHUNK * 5 + 12345));
+
+        for algo in [
+            CompressAlgo::Lzbitmap,
+            CompressAlgo::Lzfse,
+            CompressAlgo::Lz4,
+            CompressAlgo::Mixed,
+        ] {
+            if let Err(e) = probe(dir.path(), algo) {
+                eprintln!("skipping {}: {e:#}", algo.name());
+                continue;
+            }
+            let cache = Arc::new(ChunkCache::new(algo, 4 << 20));
+            let mut seq_enc = Encoder::with_cache(Arc::clone(&cache));
+            seq_enc.begin(body.len() as u64);
+            assert!(seq_enc.push(&body).unwrap());
+            let seq_rsrc = seq_enc.rsrc.clone();
+
+            let mut par_enc = Encoder::with_cache(Arc::clone(&cache));
+            let mut helper_enc = Encoder::with_cache(Arc::clone(&cache));
+            par_enc.begin(body.len() as u64);
+            let split = GIVE_UP_AFTER as usize;
+            assert!(par_enc.push(&body[..split]).unwrap());
+
+            // Alternate out-of-order helper stripes and direct owner stripes.
+            let rest = &body[split..];
+            let s1 = CHUNK * 4;
+            let s2 = CHUNK * 8;
+            let s3 = CHUNK * 12;
+            let stripe_c = helper_enc.encode_stripe(&rest[s2..s3]);
+            let stripe_a = helper_enc.encode_stripe(&rest[..s1]);
+            par_enc.append_stripe(&stripe_a).unwrap();
+            par_enc.encode_stripe_direct(&rest[s1..s2]).unwrap();
+            par_enc.append_stripe(&stripe_c).unwrap();
+            let stripe_d = helper_enc.encode_stripe(&rest[s3..]);
+            par_enc.append_stripe(&stripe_d).unwrap();
+
+            assert_eq!(par_enc.rsrc, seq_rsrc, "{} rsrc differs", algo.name());
+
+            let path = dir.path().join(format!("stripe-{}", algo.name()));
+            let f = File::create(&path).unwrap();
+            assert_eq!(par_enc.finish(&f, None, true).unwrap(), Outcome::Compressed);
+            drop(f);
+            assert_eq!(std::fs::read(&path).unwrap(), body);
+            assert_ne!(
+                std::fs::metadata(&path).unwrap().st_flags() & libc::UF_COMPRESSED,
+                0
+            );
+        }
     }
 }

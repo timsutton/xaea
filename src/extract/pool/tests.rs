@@ -135,3 +135,113 @@ fn large_files_and_metadata_always_stay_in_the_normal_queue() {
     assert!(deferred.try_pack(dir, 2).is_some());
     assert!(deferred.is_empty());
 }
+
+#[test]
+fn stripe_jobs_prefer_largest_wait_for_streams_and_unblock_on_abort() {
+    let pool = SharedPool::new(
+        PoolConfig {
+            nseg: 0,
+            readahead: 1,
+            low_water: 1,
+            max_writers: 2,
+            overflow_writers: 2,
+            defer_budget: 0,
+            max_queued_items: 8,
+            max_queued_bytes: 1 << 20,
+            batch_max: 4,
+            batch_bytes: 64 << 10,
+        },
+        None,
+    );
+
+    // Enqueue one stream and one normal batch; close work so no new items arrive.
+    let (_tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(pool.push_stream(StreamTask {
+        path: Path::new("big.bin").into(),
+        mode: 0o644,
+        size: 16 << 20,
+        prealloc: 0,
+        rx,
+    }));
+    assert!(pool.push_task(BatchTask::Mkdir {
+        path: Path::new("dir").into(),
+    }));
+    pool.close_work();
+
+    // Stream comes first.
+    let Job::Stream(_) = pool.take_job(vec![]) else {
+        panic!("expected Stream first");
+    };
+
+    // Register two stripe jobs (smaller first, larger second) while a Batch is queued.
+    let small_job = StripeJob::new(4 << 20);
+    let large_job = StripeJob::new(64 << 20);
+    small_job.push_many([StripeData::Owned(vec![1; 16])]);
+    large_job.push_many([StripeData::Owned(vec![2; 16])]);
+    pool.register_stripe_job(Arc::clone(&small_job));
+    pool.register_stripe_job(Arc::clone(&large_job));
+
+    // Normal batch still takes priority over cooperative stripes.
+    let Job::Batch(b) = pool.take_job(vec![]) else {
+        panic!("expected Batch before Stripe");
+    };
+    pool.finish_write();
+
+    // Now queues are empty; helper steals from the largest StripeJob first.
+    let Job::Stripe(t1) = pool.take_job(b) else {
+        panic!("expected largest Stripe");
+    };
+    assert_eq!(t1.bytes(), &[2; 16]);
+    drop(t1);
+    pool.finish_stripe();
+
+    let Job::Stripe(t2) = pool.take_job(vec![]) else {
+        panic!("expected second Stripe");
+    };
+    assert_eq!(t2.bytes(), &[1; 16]);
+    drop(t2);
+    pool.finish_stripe();
+
+    // With active_streams > 0 and no pending stripes, a helper waits rather than
+    // exiting early, and exits cleanly once the stream finishes.
+    let pool_ref = &pool;
+    std::thread::scope(|s| {
+        let helper = s.spawn(|| pool_ref.take_job(vec![]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        small_job.close();
+        large_job.close();
+        pool.unregister_stripe_job(&small_job);
+        pool.unregister_stripe_job(&large_job);
+        pool.finish_stream();
+        assert!(matches!(helper.join().unwrap(), Job::Done));
+    });
+
+    // Abort must wake an owner blocked in wait_for_progress().
+    let abort_pool = SharedPool::new(
+        PoolConfig {
+            nseg: 0,
+            readahead: 1,
+            low_water: 1,
+            max_writers: 2,
+            overflow_writers: 2,
+            defer_budget: 0,
+            max_queued_items: 8,
+            max_queued_bytes: 1 << 20,
+            batch_max: 4,
+            batch_bytes: 64 << 10,
+        },
+        None,
+    );
+    let stuck_job = StripeJob::new(8 << 20);
+    stuck_job.push_many([StripeData::Owned(vec![3; 16])]);
+    abort_pool.register_stripe_job(Arc::clone(&stuck_job));
+    let Job::Stripe(_in_flight) = abort_pool.take_job(vec![]) else {
+        panic!("expected Stripe");
+    };
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| stuck_job.wait_for_progress());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        abort_pool.abort();
+        assert!(!waiter.join().unwrap());
+    });
+}

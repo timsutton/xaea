@@ -13,6 +13,7 @@
 //!   metadata locks.
 
 mod deferred;
+pub(super) mod stripes;
 
 use crate::aa::Piece;
 use crate::prof::{self, C};
@@ -22,6 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+pub(super) use stripes::{StripeData, StripeJob, StripeTask};
 
 /// Multi-piece file streamed from the parser (only ~0.5% of Xcode files cross
 /// a 16 MiB segment boundary).
@@ -65,6 +67,7 @@ pub(super) enum Job {
     Decode(usize),
     Stream(StreamTask),
     Batch(Vec<BatchTask>),
+    Stripe(StripeTask),
     Done,
 }
 
@@ -125,11 +128,14 @@ struct State {
     deferred: Deferred,
     stream_q: VecDeque<StreamTask>,
     work_q: VecDeque<BatchTask>,
+    stripe_jobs: Vec<Arc<StripeJob>>,
     queued_items: usize,
     queued_bytes: usize,
     seg_in_flight: usize,
     next_seg: usize,
     active_writers: usize,
+    active_streams: usize,
+    active_stripes: usize,
     active_decoders: usize,
     work_closed: bool,
     aborted: bool,
@@ -178,11 +184,14 @@ impl SharedPool {
                 deferred,
                 stream_q: VecDeque::new(),
                 work_q: VecDeque::new(),
+                stripe_jobs: Vec::new(),
                 queued_items: 0,
                 queued_bytes: 0,
                 seg_in_flight: 0,
                 next_seg: 0,
                 active_writers: 0,
+                active_streams: 0,
+                active_stripes: 0,
                 active_decoders: 0,
                 work_closed: false,
                 aborted: false,
@@ -201,7 +210,9 @@ impl SharedPool {
         path: &Path,
     ) -> MutexGuard<'a, State> {
         if st.deferred.needs_drain(path) {
-            while !st.aborted && (!st.queues_empty() || st.active_writers > 0) {
+            while !st.aborted
+                && (!st.queues_empty() || st.active_writers > 0 || st.active_stripes > 0)
+            {
                 st = self.cv_parser.wait(st).unwrap();
             }
         }
@@ -289,7 +300,7 @@ impl SharedPool {
     /// Abort everything on error so neither parser nor workers hang.
     pub(super) fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
-        let (dropped_streams, dropped_work) = {
+        let (dropped_streams, dropped_work, aborted_stripes) = {
             let mut st = self.state.lock().unwrap();
             st.aborted = true;
             // Drop queued StreamTask receivers immediately so the parser never
@@ -299,14 +310,54 @@ impl SharedPool {
                 std::mem::take(&mut st.work_q),
                 std::mem::take(&mut st.deferred),
             );
+            let stripes = std::mem::take(&mut st.stripe_jobs);
             st.queued_items = 0;
             st.queued_bytes = 0;
             self.cv_worker.notify_all();
             self.cv_parser.notify_all();
-            (streams, work)
+            (streams, work, stripes)
         };
+        for job in &aborted_stripes {
+            job.abort();
+        }
+        drop(aborted_stripes);
         drop(dropped_streams);
         drop(dropped_work);
+    }
+
+    /// Register a large streaming file's cooperative stripe queue so otherwise-idle
+    /// workers can help encode its 64 KiB chunks. Kept sorted largest-file-first so
+    /// the longest critical-path straggler receives helper cores first.
+    pub(super) fn register_stripe_job(&self, job: Arc<StripeJob>) {
+        let mut st = self.state.lock().unwrap();
+        if st.aborted {
+            drop(st);
+            job.abort();
+            return;
+        }
+        let pos = st
+            .stripe_jobs
+            .partition_point(|j| j.file_size() >= job.file_size());
+        st.stripe_jobs.insert(pos, job);
+        self.cv_worker.notify_all();
+    }
+
+    pub(super) fn unregister_stripe_job(&self, job: &Arc<StripeJob>) {
+        let mut st = self.state.lock().unwrap();
+        st.stripe_jobs.retain(|j| !Arc::ptr_eq(j, job));
+    }
+
+    /// Wake idle workers after pushing `count` new stripes into a registered job.
+    pub(super) fn notify_stripes(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let _st = self.state.lock().unwrap();
+        if count == 1 {
+            self.cv_worker.notify_one();
+        } else {
+            self.cv_worker.notify_all();
+        }
     }
 
     pub(super) fn finish_decode(&self) {
@@ -317,13 +368,38 @@ impl SharedPool {
     pub(super) fn finish_write(&self) {
         let mut st = self.state.lock().unwrap();
         st.active_writers -= 1;
-        if st.active_writers == 0 {
+        if st.active_writers == 0 && st.active_stripes == 0 {
             self.cv_parser.notify_one();
         }
-        if st.work_closed && st.queues_empty() {
+        if st.work_closed && st.queues_empty() && st.active_streams == 0 && st.active_stripes == 0 {
             self.cv_worker.notify_all();
         } else if !st.queues_empty() {
             self.cv_worker.notify_one();
+        }
+    }
+
+    pub(super) fn finish_stream(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.active_writers -= 1;
+        st.active_streams -= 1;
+        if st.active_writers == 0 && st.active_stripes == 0 {
+            self.cv_parser.notify_one();
+        }
+        if st.work_closed && st.queues_empty() && st.active_streams == 0 && st.active_stripes == 0 {
+            self.cv_worker.notify_all();
+        } else if !st.queues_empty() {
+            self.cv_worker.notify_one();
+        }
+    }
+
+    pub(super) fn finish_stripe(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.active_stripes -= 1;
+        if st.active_writers == 0 && st.active_stripes == 0 {
+            self.cv_parser.notify_one();
+        }
+        if st.work_closed && st.queues_empty() && st.active_streams == 0 && st.active_stripes == 0 {
+            self.cv_worker.notify_all();
         }
     }
 
@@ -369,6 +445,7 @@ impl SharedPool {
             // 1. Multi-piece streaming files first so parser never blocks on Piece channel.
             if let Some(s) = st.stream_q.pop_front() {
                 st.active_writers += 1;
+                st.active_streams += 1;
                 return Job::Stream(s);
             }
             let can_decode = st.next_seg < self.cfg.nseg && st.seg_in_flight < self.cfg.readahead;
@@ -432,11 +509,32 @@ impl SharedPool {
                 self.cv_parser.notify_one();
                 return Job::Batch(batch_buf);
             }
-            if st.work_closed && st.queues_empty() {
-                self.cv_worker.notify_all();
-                if st.next_seg >= self.cfg.nseg {
-                    return Job::Done;
+            // 6. Cooperative parallel chunk-stripe compression for large
+            //    in-flight streaming files (strictly lowest priority: only
+            //    uses cores that would otherwise sit idle).
+            if !st.stripe_jobs.is_empty() {
+                let mut i = 0;
+                while i < st.stripe_jobs.len() {
+                    match st.stripe_jobs[i].try_pop() {
+                        stripes::PopResult::Task(task) => {
+                            st.active_stripes += 1;
+                            return Job::Stripe(task);
+                        }
+                        stripes::PopResult::Empty => i += 1,
+                        stripes::PopResult::Done => {
+                            st.stripe_jobs.remove(i);
+                        }
+                    }
                 }
+            }
+            if st.work_closed
+                && st.queues_empty()
+                && st.next_seg >= self.cfg.nseg
+                && st.active_streams == 0
+                && st.active_stripes == 0
+            {
+                self.cv_worker.notify_all();
+                return Job::Done;
             }
             st = prof::time(C::WRecv, || self.cv_worker.wait(st).unwrap());
         }

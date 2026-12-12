@@ -1,9 +1,10 @@
 //! Writer threads: they execute every filesystem syscall of the stream
 //! phase, and the final link and directory-mode passes.
 
-use super::pool::{BatchTask, IoGate, SharedPool, StreamTask};
+use super::pool::stripes::{OwnerStripe, PARALLEL_MIN_SIZE, REFILL_WATERMARK, STRIPE_BYTES};
+use super::pool::{BatchTask, IoGate, SharedPool, StreamTask, StripeData, StripeJob, StripeTask};
 use crate::aa::Piece;
-use crate::decmpfs::{self, ArenaPrepared};
+use crate::decmpfs::{self, ArenaPrepared, CHUNK};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
@@ -11,7 +12,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 /// Current process umask plus effective directory default.
@@ -225,6 +227,15 @@ impl Writer {
         Ok(())
     }
 
+    /// Encode one cooperative chunk stripe for a large in-flight streaming file
+    /// owned by another worker, reusing this worker's scratch buffer and shared
+    /// chunk cache.
+    pub(super) fn run_stripe(&mut self, task: StripeTask) {
+        if let Some(enc) = self.enc.as_mut() {
+            task.run(enc);
+        }
+    }
+
     fn recv_piece(rx: &Receiver<Piece>, pool: &SharedPool) -> Option<Piece> {
         loop {
             match rx.recv_timeout(Duration::from_millis(20)) {
@@ -239,9 +250,177 @@ impl Writer {
         }
     }
 
+    /// Slice a `Piece` into 64 KiB-aligned stripes, carrying any straddling
+    /// partial chunk across piece boundaries in `tail_stage`, and enqueue them
+    /// in a single lock acquisition. Returns the number of stripes enqueued.
+    fn enqueue_piece_stripes(tail_stage: &mut Vec<u8>, mut piece: Piece, job: &StripeJob) -> usize {
+        let mut batch = Vec::with_capacity(piece.len() / STRIPE_BYTES + 2);
+        if !tail_stage.is_empty() {
+            let want = CHUNK - tail_stage.len();
+            let take = want.min(piece.len());
+            tail_stage.extend_from_slice(&piece.bytes()[..take]);
+            piece.start += take;
+            if tail_stage.len() == CHUNK {
+                let completed = std::mem::replace(tail_stage, Vec::with_capacity(CHUNK));
+                batch.push(StripeData::Owned(completed));
+            }
+        }
+        let full_bytes = (piece.len() / CHUNK) * CHUNK;
+        if full_bytes > 0 {
+            let mut pos = piece.start;
+            let full_end = piece.start + full_bytes;
+            while pos < full_end {
+                let next = (pos + STRIPE_BYTES).min(full_end);
+                batch.push(StripeData::Piece(Piece {
+                    buf: piece.buf.clone(),
+                    start: pos,
+                    end: next,
+                }));
+                pos = next;
+            }
+            piece.start = full_end;
+        }
+        if piece.len() > 0 {
+            tail_stage.extend_from_slice(piece.bytes());
+        }
+        if batch.is_empty() {
+            0
+        } else {
+            job.push_many(batch)
+        }
+    }
+
+    /// Cooperative parallel compression of a large streaming file after it has
+    /// passed the sequential `GIVE_UP_AFTER` prefix check on a chunk boundary.
+    fn run_stream_parallel(
+        &mut self,
+        path: &Path,
+        size: u64,
+        first_rem: Option<Piece>,
+        rx: &Receiver<Piece>,
+        pool: &SharedPool,
+    ) -> Result<()> {
+        struct StripeJobGuard<'a> {
+            pool: &'a SharedPool,
+            job: Arc<StripeJob>,
+        }
+        impl Drop for StripeJobGuard<'_> {
+            fn drop(&mut self) {
+                self.job.abort();
+                self.pool.unregister_stripe_job(&self.job);
+            }
+        }
+
+        let job = StripeJob::new(size);
+        let guard = StripeJobGuard {
+            pool,
+            job: Arc::clone(&job),
+        };
+        let mut tail_stage = Vec::with_capacity(CHUNK);
+        if let Some(rem) = first_rem {
+            let _ = Self::enqueue_piece_stripes(&mut tail_stage, rem, &job);
+        }
+        // Register after seeding the initial remainder so woken helpers find
+        // stripes immediately on their first `try_pop()`.
+        pool.register_stripe_job(Arc::clone(&job));
+
+        let mut rx_open = true;
+        while rx_open {
+            if pool.is_aborted() {
+                return Ok(());
+            }
+            while rx_open && job.buffered_len() < REFILL_WATERMARK {
+                match rx.try_recv() {
+                    Ok(piece) => {
+                        let n = Self::enqueue_piece_stripes(&mut tail_stage, piece, &job);
+                        pool.notify_stripes(n);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        rx_open = false;
+                        if !tail_stage.is_empty() {
+                            let n =
+                                job.push_many([StripeData::Owned(std::mem::take(&mut tail_stage))]);
+                            pool.notify_stripes(n);
+                        }
+                        job.close();
+                        break;
+                    }
+                }
+            }
+            job.drain_ready(self.enc.as_mut().unwrap())
+                .with_context(|| format!("compress {}", path.display()))?;
+            if let Some(owner_stripe) = job.try_pop_for_owner() {
+                match owner_stripe {
+                    OwnerStripe::Direct(data) => {
+                        let enc = self.enc.as_mut().unwrap();
+                        prof::time(C::WCompress, || enc.encode_stripe_direct(data.bytes()))
+                            .with_context(|| format!("compress {}", path.display()))?;
+                    }
+                    OwnerStripe::OutOfOrder(stask) => {
+                        stask.run(self.enc.as_mut().unwrap());
+                    }
+                }
+                continue;
+            }
+            if !rx_open {
+                break;
+            }
+            if job.buffered_len() >= REFILL_WATERMARK {
+                let _ = job.wait_for_progress();
+                continue;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(piece) => {
+                    let n = Self::enqueue_piece_stripes(&mut tail_stage, piece, &job);
+                    pool.notify_stripes(n);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    rx_open = false;
+                    if !tail_stage.is_empty() {
+                        let n = job.push_many([StripeData::Owned(std::mem::take(&mut tail_stage))]);
+                        pool.notify_stripes(n);
+                    }
+                    job.close();
+                }
+            }
+        }
+
+        loop {
+            if pool.is_aborted() {
+                return Ok(());
+            }
+            job.drain_ready(self.enc.as_mut().unwrap())
+                .with_context(|| format!("compress {}", path.display()))?;
+            if let Some(owner_stripe) = job.try_pop_for_owner() {
+                match owner_stripe {
+                    OwnerStripe::Direct(data) => {
+                        let enc = self.enc.as_mut().unwrap();
+                        prof::time(C::WCompress, || enc.encode_stripe_direct(data.bytes()))
+                            .with_context(|| format!("compress {}", path.display()))?;
+                    }
+                    OwnerStripe::OutOfOrder(stask) => {
+                        stask.run(self.enc.as_mut().unwrap());
+                    }
+                }
+                continue;
+            }
+            if !job.wait_for_progress() {
+                break;
+            }
+        }
+        job.drain_ready(self.enc.as_mut().unwrap())
+            .with_context(|| format!("compress {}", path.display()))?;
+        drop(guard);
+        Ok(())
+    }
+
     /// Execute a multi-piece streaming file. In compress mode, encodes all
     /// chunks from `task.rx` *outside* `io_gate` before opening the inode
-    /// (opening immediately only if the encoder gives up mid-file).
+    /// (opening immediately only if the encoder gives up mid-file). Large
+    /// compressible files (>= `PARALLEL_MIN_SIZE`) publish 64 KiB-aligned
+    /// stripes after passing `GIVE_UP_AFTER` so idle workers can help encode.
     pub(super) fn run_stream(
         &mut self,
         task: StreamTask,
@@ -262,38 +441,60 @@ impl Writer {
             let mut plain_fd: Option<File> = None;
             let mut off = 0u64;
             let mut pre = prealloc;
+            let parallel_eligible = size >= PARALLEL_MIN_SIZE;
             while let Some(piece) = Self::recv_piece(&rx, pool) {
-                let bytes = piece.bytes();
                 if let Some(ref f) = plain_fd {
+                    let bytes = piece.bytes();
                     Self::pwrite_all(f, bytes, off)?;
-                } else {
-                    let e = self.enc.as_mut().unwrap();
-                    let keep = prof::time(C::WCompress, || e.push(bytes))
-                        .with_context(|| format!("compress {}", path.display()))?;
-                    if !keep {
-                        let _permit = io_gate.map(IoGate::acquire);
-                        let (open_mode, mut chmod) = self.plan_mode(mode, false);
-                        let (f, fresh) = self.open_file_rel(&path, open_mode)?;
-                        if !fresh {
-                            chmod = Some(mode);
-                        }
-                        if let Some(m) = chmod {
-                            prof::time(C::WFchmod, || {
-                                f.set_permissions(std::fs::Permissions::from_mode(m))
-                            })
-                            .with_context(|| format!("fchmod {}", path.display()))?;
-                        }
-                        if pre > 0 {
-                            let _ = preallocate(&f, pre);
-                            pre = 0;
-                        }
-                        let e = self.enc.as_mut().unwrap();
-                        prof::time(C::WStore, || e.spill(&f))
-                            .with_context(|| format!("write {}", path.display()))?;
-                        plain_fd = Some(f);
-                    }
+                    off += bytes.len() as u64;
+                    continue;
                 }
-                off += bytes.len() as u64;
+                let take = if parallel_eligible {
+                    let need = (decmpfs::GIVE_UP_AFTER - off) as usize;
+                    need.min(piece.len())
+                } else {
+                    piece.len()
+                };
+                let bytes = &piece.bytes()[..take];
+                let e = self.enc.as_mut().unwrap();
+                let keep = prof::time(C::WCompress, || e.push(bytes))
+                    .with_context(|| format!("compress {}", path.display()))?;
+                off += take as u64;
+                if !keep {
+                    let _permit = io_gate.map(IoGate::acquire);
+                    let (open_mode, mut chmod) = self.plan_mode(mode, false);
+                    let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+                    if !fresh {
+                        chmod = Some(mode);
+                    }
+                    if let Some(m) = chmod {
+                        prof::time(C::WFchmod, || {
+                            f.set_permissions(std::fs::Permissions::from_mode(m))
+                        })
+                        .with_context(|| format!("fchmod {}", path.display()))?;
+                    }
+                    if pre > 0 {
+                        let _ = preallocate(&f, pre);
+                        pre = 0;
+                    }
+                    let e = self.enc.as_mut().unwrap();
+                    prof::time(C::WStore, || e.spill(&f))
+                        .with_context(|| format!("write {}", path.display()))?;
+                    if take < piece.len() {
+                        let rem = &piece.bytes()[take..];
+                        Self::pwrite_all(&f, rem, off)?;
+                        off += rem.len() as u64;
+                    }
+                    plain_fd = Some(f);
+                } else if parallel_eligible && off == decmpfs::GIVE_UP_AFTER {
+                    let rem = (take < piece.len()).then(|| Piece {
+                        buf: piece.buf,
+                        start: piece.start + take,
+                        end: piece.end,
+                    });
+                    self.run_stream_parallel(&path, size, rem, &rx, pool)?;
+                    break;
+                }
             }
             if pool.is_aborted() {
                 return Ok(());
@@ -721,5 +922,156 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_stream_roundtrips_with_helpers_and_bails_on_incompressible() {
+        use crate::decmpfs::{ChunkCache, CompressAlgo};
+        use crate::extract::pool::Job;
+        use std::os::macos::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let make_compressible = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| b"parallel stripe compression test data "[i % 38] ^ (i / 4099) as u8)
+                .collect()
+        };
+        let make_noise = |len: usize| -> Vec<u8> {
+            let mut s = 0x9e37_79b9_7f4a_7c15u64;
+            (0..len)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    s as u8
+                })
+                .collect()
+        };
+
+        // 5.5 MiB + odd tail so it exceeds PARALLEL_MIN_SIZE (4 MiB), crosses
+        // GIVE_UP_AFTER (2 MiB), and ends mid-64 KiB chunk.
+        let comp_body = make_compressible((5 << 20) + 600_003);
+        let noise_body = make_noise((5 << 20) + 123_457);
+
+        for algo in [CompressAlgo::Lzbitmap, CompressAlgo::Lzfse] {
+            if decmpfs::probe(root, algo).is_err() {
+                continue;
+            }
+            let pool = Arc::new(SharedPool::new(
+                PoolConfig {
+                    nseg: 0,
+                    readahead: 1,
+                    low_water: 1,
+                    max_writers: 4,
+                    overflow_writers: 4,
+                    defer_budget: 0,
+                    max_queued_items: 16,
+                    max_queued_bytes: 1 << 20,
+                    batch_max: 4,
+                    batch_bytes: 64 << 10,
+                },
+                None,
+            ));
+            let cache = Arc::new(ChunkCache::new(algo, 4 << 20));
+            let comp_name = format!("comp-{}.bin", algo.name());
+            let noise_name = format!("noise-{}.bin", algo.name());
+
+            let (tx1, rx1) = sync_channel::<Piece>(8);
+            let (tx2, rx2) = sync_channel::<Piece>(8);
+            assert!(pool.push_stream(StreamTask {
+                path: Path::new(&comp_name).into(),
+                mode: 0o644,
+                size: comp_body.len() as u64,
+                prealloc: 0,
+                rx: rx1,
+            }));
+            assert!(pool.push_stream(StreamTask {
+                path: Path::new(&noise_name).into(),
+                mode: 0o644,
+                size: noise_body.len() as u64,
+                prealloc: 0,
+                rx: rx2,
+            }));
+            pool.close_work();
+
+            std::thread::scope(|s| {
+                // Spawn 4 unified workers so helpers steal stripes from `comp_body`.
+                let mut workers = Vec::new();
+                for _ in 0..4 {
+                    let pool = Arc::clone(&pool);
+                    let cache = Arc::clone(&cache);
+                    workers.push(s.spawn(move || -> Result<()> {
+                        let mut w = Writer::new(
+                            root.to_path_buf(),
+                            0o022,
+                            Some(decmpfs::Encoder::with_cache(cache)),
+                        );
+                        loop {
+                            match pool.take_job(vec![]) {
+                                Job::Done => break,
+                                Job::Stream(stask) => {
+                                    let r = w.run_stream(stask, None, &pool);
+                                    pool.finish_stream();
+                                    r?;
+                                }
+                                Job::Stripe(stask) => {
+                                    w.run_stripe(stask);
+                                    pool.finish_stripe();
+                                }
+                                Job::Batch(_) | Job::Decode(_) => unreachable!(),
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+
+                // Feed odd-sized pieces (not multiples of 64 KiB) to exercise
+                // chunk straddling across piece boundaries and GIVE_UP_AFTER.
+                let feed = |tx: std::sync::mpsc::SyncSender<Piece>, data: &[u8]| {
+                    let mut off = 0;
+                    for &step in &[700_001usize, 1_900_003, 1_500_007, 2_000_000, 2_000_000] {
+                        if off >= data.len() {
+                            break;
+                        }
+                        let end = (off + step).min(data.len());
+                        tx.send(Piece {
+                            buf: SegBuf::from(data[off..end].to_vec()),
+                            start: 0,
+                            end: end - off,
+                        })
+                        .unwrap();
+                        off = end;
+                    }
+                    drop(tx);
+                };
+                feed(tx1, &comp_body);
+                feed(tx2, &noise_body);
+
+                for h in workers {
+                    h.join().unwrap().unwrap();
+                }
+            });
+
+            let comp_path = root.join(&comp_name);
+            assert_eq!(std::fs::read(&comp_path).unwrap(), comp_body);
+            assert_ne!(
+                std::fs::metadata(&comp_path).unwrap().st_flags() & libc::UF_COMPRESSED,
+                0,
+                "{} should stay compressed",
+                algo.name()
+            );
+
+            let noise_path = root.join(&noise_name);
+            assert_eq!(std::fs::read(&noise_path).unwrap(), noise_body);
+            assert_eq!(
+                std::fs::metadata(&noise_path).unwrap().st_flags() & libc::UF_COMPRESSED,
+                0,
+                "{} incompressible stream should spill to plain",
+                algo.name()
+            );
+        }
     }
 }

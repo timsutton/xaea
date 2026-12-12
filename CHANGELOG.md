@@ -27,6 +27,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 * On macOS, `extract` reuses compressed data for repeated chunks in AEA
   archives with `lzbitmap` and `lzfse`. This saves encoding work at the cost
   of up to 256 MiB of cached data.
+* On macOS, large multi-segment files now compress their 64 KiB `decmpfs`
+  chunks cooperatively across otherwise-idle worker threads, cutting end-of-run
+  compression drain time (~50% lower drain barrier and ~100–130 ms faster full
+  Xcode 27.3 RC extraction under `lzfse` and `lzbitmap` on M4 Pro, with zero
+  regression on default `mixed` or `lz4`).
 
 ### Removed
 

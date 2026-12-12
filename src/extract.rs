@@ -425,7 +425,7 @@ fn extract_body(
                     }
                     Job::Stream(stask) => {
                         let res = writer.run_stream(stask, io_gate.as_deref(), &pool);
-                        pool.finish_write();
+                        pool.finish_stream();
                         if let Err(e) = res {
                             pool.abort();
                             return Err(e);
@@ -440,6 +440,11 @@ fn extract_body(
                             return Err(e);
                         }
                         batch_buf = b;
+                    }
+                    Job::Stripe(stask) => {
+                        writer.run_stripe(stask);
+                        pool.finish_stripe();
+                        batch_buf = Vec::new();
                     }
                 }
             }
