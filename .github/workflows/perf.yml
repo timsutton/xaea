@@ -33,7 +33,7 @@ env:
   # Same pinned compiler as ci.yml, so benchmarks stay comparable across runs
   # and across codegen changes from a Rust release. Renovate keeps both the
   # action digests and this value current (regex manager rule in renovate.json).
-  RUST_VERSION: 1.100.0
+  RUST_VERSION: 1.100.1
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
