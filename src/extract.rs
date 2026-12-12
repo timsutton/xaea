@@ -430,6 +430,7 @@ fn extract_body(
         }));
     }
     drop(dtx);
+    drop(cache);
 
     let _timeline = {
         let p = prog.clone();

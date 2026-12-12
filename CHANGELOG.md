@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
-* On macOS, `extract` reuses compressed data for repeated chunks in Xcode
+* On macOS, `extract` reuses compressed data for repeated chunks in AEA
   archives with `lzbitmap` and `lzfse`. This saves encoding work at the cost
   of up to 256 MiB of cached data.
 
