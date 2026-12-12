@@ -1387,6 +1387,65 @@ of free space. The combined build cloned 67,099 files and used 3,722,264 KiB,
 saving 403 MiB (10%). These are volume free-space deltas, since `du` counts
 shared blocks for each file.
 
+## Tail straggler measurement and cooperative parallel chunk compression (not adopted, PR #178)
+
+Measured on Mac mini M4 Pro (14c: 10P + 4E, 64 GiB RAM, APFS) against
+`fixtures/Xcode_27.3_Release_Candidate.aea` (9.72 GiB payload, 624 segments,
+126,208 files; 16 workers, 5 writers, `--release --features profile`, warm
+cache, `.noindex` local APFS temp dir).
+
+### Phase 1: Tail-straggler profiling on `fc993f4`
+
+A temporary 20 ms worker-state sampler plus per-file timing trace across 3
+warm passes of each compression mode (`mixed`, `lzbitmap`, `lzfse`, `lz4`)
+established:
+
+- **Pre-`parser_done` utilization is ~99% saturated across all modes.** Huge
+  mid-archive binaries (`swift-frontend`, `sourcekitdInProc`,
+  `lib_InternalSwiftScan.dylib`, `clang`, `libclang.dylib`, 122–166 MiB each)
+  take 412–598 ms in `mixed`/`lzbitmap` and 1,080–1,553 ms in `lzfse`, but all
+  16 workers are busy during that window; only brief 40–80 ms dips occur near
+  the last LZMA segment. Parser `stream_tx` send-blocking is negligible
+  (11–109 ms total across 1,116 sends).
+- **Post-`parser_done` drain headroom depends strongly on codec** (excluding
+  the ~200 ms `linkpass` + dir-mode pass):
+
+| Mode | Total wall | Post-`parser_done` drain | Remaining `comp_cpu` | Avg `Idle+Done` / 16 | Theoretical max recoverable | Leading stragglers |
+|---|---:|---:|---:|---:|---:|---|
+| `mixed` (default) | ~8.1–8.2 s | 84–116 ms | 0.42–0.74 s | 8.3–10.7 | ~32–60 ms (~0.5%) | `RealityFoundation` (42.6 MiB, 109–114 ms), `VFX` (37.0 MiB, 101–105 ms), `CodeResources` (31.3 MiB, 55–60 ms), `SceneKit` (20.5 MiB) |
+| `lzbitmap` | ~8.2–8.4 s | 72–86 ms (or 232 ms if `IoGate`-bound) | 0.35–0.70 s | 8–10 | ~19–45 ms | same tail frameworks |
+| `lz4` | ~7.1–7.4 s | 18–35 ms (or 245 ms if `IoGate`-bound) | 0.14–0.27 s | 9–11 | ~12–19 ms | same tail frameworks |
+| `lzfse` | ~10.9 s | **291–427 ms** (pure compression, `Fs+Gate` avg ≤ 0.18) | **1.24–2.13 s** | **11.0–11.6** | **~141–206 ms** (~1.3–2.0%) | `LLDB` (182.9 MiB, 2,926 chunks, 1,439–1,553 ms encode running 290–427 ms past `parser_done`), `CoreRealityIO` (92.4 MiB, 595 ms), `VFX` (37.0 MiB, 286 ms), `RealityFoundation` (42.6 MiB, 288 ms), `ModelIO` (47.3 MiB, 380 ms), `CoreRE` (80.9 MiB, 553 ms) |
+
+For `LLDB` under `lzfse`, the parser had already pushed all 13 segments into
+`sync_channel(16)` well before `parser_done`; ~50–64 MiB of already-decoded
+pieces sat buffered in `rx` while the single owner worker encoded them
+serially at ~0.49 ms/chunk.
+
+### Phase 2: Cooperative 64 KiB stripe prototype (rejected)
+
+A prototype (PR #178) encoded the first `GIVE_UP_AFTER` (2 MiB, exact 32-chunk
+boundary) of large multi-segment `StreamTask`s (`size >= 4 MiB`) sequentially
+to preserve cheap incompressible early-bail, then exposed 512 KiB (8 × 64 KiB)
+zero-copy stripes on `SharedPool` at strictly lowest scheduling priority so
+otherwise-idle workers could help compress tail stragglers.
+
+Alternating stock (`fc993f4`) vs cooperative-stripe runs on M4 Pro (`--release
+--features profile`, `XAEA_STATS=1`, `/usr/bin/time -l`):
+
+| Mode | Pairs | Stock drain barrier | Par drain barrier | Stock wall (range) | Par wall (range) | Typical wall Δ | Peak RSS | `du -sk` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `lzfse` | 7 | 0.26–0.40 s (med 0.34 s) | **0.12–0.19 s (med 0.16 s)** | 10.88–11.24 s | 10.70–11.12 s | **−100 to −130 ms** (6/7 wins) | ~2.7 GiB (flat) | 3,761,452 K (identical) |
+| `mixed` (default) | 9 | 0.09–0.12 s (med 0.10 s) | **0.01–0.08 s (med 0.04 s)** | 8.14–8.38 s | 8.08–8.41 s | **−40 to −60 ms** (flat CPU) | ~3.0 GiB (flat) | 4,086,784 K (−1.17 MiB) |
+| `lzbitmap` | 2 | 0.07–0.09 s | **0.03–0.04 s** | 8.54–8.64 s | 8.41–8.54 s | **−100 to −130 ms** | ~3.3 GiB (flat) | 4,045,836 K (−1.17 MiB) |
+| `lz4` | 2 | 0.03–0.04 s | **0.01 s** | 7.13–7.26 s | 7.16–7.26 s | ~0 ms (flat) | ~3.0 GiB (flat) | 4,869,472 K (−1.12 MiB) |
+
+The prototype was closed without merging: on the default `mixed` codec (and
+`lz4`), the ~40–60 ms (~0.5%) saving sits inside run-to-run noise and does not
+justify ~1,150 lines of additional `SharedPool` priority, stripe state-machine,
+and out-of-order reassembly complexity. Even under opt-in `lzfse`, the gain is
+only ~1%.
+
 ## Re-measuring
 
 ```sh
