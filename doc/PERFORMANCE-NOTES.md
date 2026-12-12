@@ -1429,3 +1429,86 @@ scripts/bench_k8s.py -d fixtures/Xcode_27.3_beta_2.aea 'lzma-turbo=--decoder lzm
 scripts/bench_k8s.py --fs xfs fixtures/Xcode_27.3_beta_2.aea 'w4=-w 4' 'w8=-w 8' 'w12=-w 12'
 scripts/bench_k8s.py --stats Xcode_27.3_beta_2.aea
 ```
+
+## Incremental APFS extraction (`--base <DIR>`)
+
+On macOS/APFS, consecutive Xcode releases share a large fraction of unchanged
+files. Measuring overlap between `Xcode_27.3_beta_2.aea` (`Xcode-beta.app`)
+and `Xcode_27.3_Release_Candidate.aea` (`Xcode.app`, 126,208 regular files,
+9.717 GiB logical, 3.899 GiB physical under default `mixed` compression) on an
+M4 Max showed:
+
+* **Exact relative-path match** (accounting for top-level bundle rename
+  `Xcode-beta.app` → `Xcode.app`): 116,191 / 126,208 files (92.1%),
+  4.143 / 9.717 GiB logical (42.6%), 1.780 / 3.899 GiB physical (45.7%).
+* **Cross-path content match** (renamed/moved identical files): only 40 extra
+  files (0.006 GiB logical, 0.16% of matchable bytes). Because exact relative
+  path captures 99.84% of all matchable bytes, `--base` uses direct O(1)
+  path lookup with zero startup directory-walk overhead.
+* **Size distribution of unchanged files**: files ≥ 128 KiB are only 3,895
+  files (3.4% of unchanged files) yet account for ~66% of unchanged physical
+  bytes (1.15 GiB); files < 64 KiB are ~109k files whose clone + verify +
+  rename syscall cost exceeds direct writes.
+* **APFS `fclonefileat` on `UF_COMPRESSED` files**: preserves `UF_COMPRESSED`
+  and `com.apple.decmpfs` (inline and resource-fork), shares physical blocks
+  between source and clone, and keeps source and clone independently editable
+  (copy-on-write).
+
+### Design and safety invariants
+
+For files ≥ 128 KiB (`DEFAULT_MIN_BYTES`), each worker:
+
+1. Resolves the archive-relative path against `--base` (handling exact matches,
+   pointing directly at a renamed bundle like `Xcode-beta.app`, or pointing at
+   a parent directory containing a single renamed bundle).
+2. Opens the base candidate with `O_NOFOLLOW | O_NONBLOCK`, checks same-device,
+   exact size, and compatible compression flags (`--no-compress` rejects
+   `UF_COMPRESSED`; explicit `--compress-algo` requires a matching codec;
+   default `mixed` accepts any standard kernel-readable APFS decmpfs codec).
+3. For batch files ≥ 256 KiB, probes tail 32 KiB (catches Mach-O
+   `LC_CODE_SIGNATURE` changes immediately), head 4 KiB, and mid 4 KiB before
+   calling `fclonefileat`.
+4. Stages the clone via `fclonefileat(..., CLONE_NOOWNERCOPY)` into a
+   per-worker `0o700` staging directory on the output volume, verifies xattrs
+   (only `com.apple.provenance` allowed beyond hidden compression xattrs),
+   adjusts permissions if needed, and reads back every byte of the private
+   staged clone (256 KiB reads) against the decoded archive payload — ruling
+   out TOCTOU races on a concurrently modified base tree.
+5. Atomically publishes the verified clone with `renameatx_np(..., RENAME_EXCL)`
+   under `IoGate`. Multi-piece streaming files (e.g. `CoreTypes.pkg`, 298 MiB)
+   verify incrementally per piece and replay the already-verified prefix from
+   the private clone if a later piece diverges.
+
+### Physical APFS disk space and speed (M4 Max, Xcode 27.3 RC)
+
+Physical volume delta measured via `df -k` on a dedicated 20 GiB APFS sparse
+image (stock RC adds +4,078.1 MiB on top of Beta 2):
+
+| Threshold | Scenario | Physical delta | Saved vs stock | Cloned files |
+|-----------|----------|---------------:|---------------:|-------------:|
+| 64 KiB | Beta 2 → RC (`mixed`) | +2,822.3 MiB | 1,256.4 MiB (30.8%) | 6,960 |
+| 128 KiB (default) | Beta 2 → RC (`mixed`) | +2,902.5 MiB | 1,175.6 MiB (28.8%) | 3,895 |
+| 64 KiB | RC → RC (`mixed`) | +707.4 MiB | 3,371.3 MiB (82.7%) | 10,108 |
+| 128 KiB (default) | RC → RC (`mixed`) | +818.3 MiB | 3,259.8 MiB (79.9%) | 6,194 |
+
+5-round alternating benchmark on M4 Max (`Xcode_27.3_Release_Candidate.aea`,
+default `mixed`, median / mean across 5 alternating rounds):
+
+| Mode | Wall (median / mean) | User CPU (mean) | Sys CPU (mean) | Peak RSS (mean) | Cloned |
+|------|---------------------:|----------------:|---------------:|----------------:|-------:|
+| Stock (`mixed`) | 6.82 s / 6.76 s | 71.83 s | 17.95 s | 2,620 MiB | — |
+| `--base` Beta 2 (128 KiB, default) | 6.76 s / 6.73 s | 65.92 s | 21.29 s | 2,611 MiB | 3,895 |
+| `--base` Beta 2 (64 KiB) | 6.93 s / 6.85 s | 65.13 s | 22.43 s | 2,611 MiB | 6,960 |
+| `--base` RC (64 KiB) | 5.84 s / 5.82 s | 50.25 s | 23.77 s | 1,893 MiB | 10,108 |
+
+128 KiB was chosen as the default threshold: it beats stock wall time in every
+round on Beta 2 → RC (saving ~6 s user CPU) while keeping 94% of the 64 KiB
+physical disk savings (1,175.6 MiB vs 1,256.4 MiB). Under `--compress-algo
+lzbitmap` (3 alternating rounds), stock averaged 7.07 s, Beta 2 → RC averaged
+7.07 s (2,900 cloned), and RC → RC averaged 6.04 s (5,681 cloned, −14.6%).
+
+Full verification against a stock RC extraction confirmed 100% identical
+structure, modes, symlinks, and byte-for-byte contents across all 167,551
+entries (126,208 regular files), `codesign --verify --deep --strict` passed,
+base tree metadata/hashes remained untouched, and mutating both plain and
+`UF_COMPRESSED` cloned files left the base tree unchanged.
