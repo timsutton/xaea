@@ -1193,6 +1193,70 @@ Other prototypes tested in the same investigation:
   took 3.96 vs 3.99 s in two M4 Pro dry-run pairs. This would require
   another dependency API change for less than 1% in the decode-heavy case.
 
+## APFS output experiments on Xcode 27.3 RC
+
+These were screening runs with temporary release builds, full verification
+and checksums, fresh APFS output trees under a .noindex directory, and 3 s
+between runs. Times are the extractor's JSON seconds, excluding process
+startup. Each experimental cell is one extraction per machine. Keep small
+differences in perspective given the spread between baseline runs.
+
+### Adaptive writer limits
+
+On `62a4623` (including the ARM64 decoder fork), the stock pool caps concurrent
+filesystem operations at six on M4 Max and five on M4 Pro. It already steers
+workers toward decoding when the I/O gate backs up. We also tried varying the
+gate itself, keeping compression outside it. The prototypes switched to decode
+at one waiter instead of two and counted admissions by limit and occupancy.
+The first ramp uses all segments in flight, including active decoders, and
+opens fully when no more segments can be scheduled. The second subtracts
+active decoders and opens fully when the final segment is claimed. Both ramp
+linearly from two to the stock cap over the 160-segment window, rounding down.
+The last two policies switch at 120 decoded segments awaiting consumption.
+
+| Policy | M4 Max (s) | M4 Pro (s) |
+|---|---:|---:|
+| Stock, before / after | 6.45 / 6.64 | 8.15 / 8.33 |
+| Ramp with segments in flight | 6.88 | 8.63 |
+| Ramp with decoded segments | 6.83 | 8.50 |
+| Stock cap, drop to three at 120 | 7.14 | 8.75 |
+| Four, rise to stock cap + 2 at 120 | 6.84 | 8.40 |
+
+M4 Max ran in table order, M4 Pro in reverse between the two stock runs.
+The first ramp admitted 9,305 of 14,725 batches or streams below the stock
+limit on M4 Max. Dropping to three with a deep queue cut system CPU time
+to 14.34 s (stock 15.02 / 15.19 s) but took longest to finish. Raising the
+limit to eight drove system CPU time to 17.24 s.
+
+### Cloning duplicates and skipping small writes to decmpfs
+
+Earlier builds based on `8febc5d` (PR #160, before the decoder fork) tried
+two ways to avoid encoding and setting extended attributes for individual
+files. M4 Pro ran the listed variants in table order. M4 Max ran
+the variants in reverse after the baseline.
+
+| Policy | M4 Max (s) | M4 Pro (s) | du -sk (KiB) |
+|---|---:|---:|---:|
+| Stock | 6.60 | 8.33 | 4,047,008 |
+| Clone identical files | 7.25 | 9.13 | 4,047,008 |
+| Write 112 B through 16 KiB plain | 6.54 | 8.10 | 4,211,660 |
+| Write 112 B through 64 KiB plain | 6.33 | 7.92 | 4,559,668 |
+
+- The clone prototype indexed completed nonempty single-piece files by
+  SHA-256 and mode and used `clonefile` on a hit. More than 60,000 clones
+  succeeded on each machine, yet system CPU time rose from 14.49 to 17.72 s
+  on M4 Max and 17.23 to 20.41 s on M4 Pro. Restricting candidates to files
+  over 4 KiB still took 8.96 s on M4 Pro. `du` counts shared extents for
+  each clone, so these numbers cannot establish physical space savings.
+  The prototype trusted earlier paths in a private benchmark tree. Shipping
+  this would also require handling replacement or modification of a source.
+- The 64 KiB cutoff saved about 4–5% in these runs for 501 MiB more per
+  install. The existing LZ4 option on supported macOS versions gives a
+  larger speedup per additional MiB (see current benchmarks).
+- A separate scheduling probe spread batches across directories by rotating
+  among queue quartiles and advancing to the next mkdir. It took 8.72 s vs
+  8.60 s stock on M4 Pro. The extra queue work showed no clear payoff.
+
 ## Re-measuring
 
 ```sh
