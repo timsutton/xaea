@@ -49,7 +49,7 @@ jobs:
 
   required:
     name: CI passed
-    needs: [changes, clippy, test-linux]
+    needs: [changes, clippy, test-linux, test]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -59,11 +59,12 @@ jobs:
           MARKDOWN_ONLY: ${{ needs.changes.outputs.markdown_only }}
           CLIPPY: ${{ needs.clippy.result }}
           TEST: ${{ needs.test-linux.result }}
+          TEST_MACOS: ${{ needs.test.result }}
         run: |
           [[ "$CHANGES" == success ]] || exit 1
           case "$MARKDOWN_ONLY" in
-            true)  [[ "$CLIPPY" == skipped && "$TEST" == skipped ]] ;;
-            false) [[ "$CLIPPY" == success && "$TEST" == success ]] ;;
+            true)  [[ "$CLIPPY" == skipped && "$TEST" == skipped && "$TEST_MACOS" == skipped ]] ;;
+            false) [[ "$CLIPPY" == success && "$TEST" == success && "$TEST_MACOS" == success ]] ;;
             *) exit 1 ;;
           esac
 
@@ -98,7 +99,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # Keep only the Linux test required, as in the original branch rules.
   test-linux:
     needs: changes
     if: needs.changes.outputs.markdown_only == 'false'
