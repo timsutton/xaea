@@ -49,7 +49,8 @@ def run(bin_: str, archive: str, extra: list[str], settle: float) -> tuple[float
     cmd = ["caffeinate", "-i", "/usr/bin/time", "-l", bin_, "extract", archive, str(OUT), *args]
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0:
-        sys.exit(f"run failed ({p.returncode}): {p.stderr.strip()[-500:]}")
+        Path("/tmp/paired_ab_fail.log").write_text(p.stderr)
+        sys.exit(f"run failed ({p.returncode}): {p.stderr.strip()[:400]}")
     m = TIME_RE.search(p.stderr)
     r = RSS_RE.search(p.stderr)
     if not m:
