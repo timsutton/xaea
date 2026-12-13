@@ -133,6 +133,18 @@ impl CompressAlgo {
     }
 }
 
+/// Prototype knob: byte threshold at which a mixed-mode file is encoded with
+/// LZ4 instead of LZBITMAP. 0 = off. Experiment-only.
+fn big_lz4_setting(algo: CompressAlgo) -> usize {
+    if algo != CompressAlgo::Mixed {
+        return 0;
+    }
+    std::env::var("XAEA_BIG_LZ4")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 /// After this many input bytes, give up on a file that has saved < 2%:
 /// archives, images and the large `.pkg` payloads never get better, and
 /// encoding them only to decode them again is wasted CPU.
@@ -377,6 +389,10 @@ pub struct Encoder {
     // Mixed uses the normal LZBITMAP cache and streaming path. Keep the
     // fast encoder separate so a batch can contain files of both types.
     fast: Option<Box<Encoder>>,
+    /// Prototype knob (`XAEA_BIG_LZ4`): payload bytes at which a
+    /// mixed-mode file goes to the LZ4 encoder regardless of content.
+    /// 0 = off.
+    big_lz4: usize,
     cache: Option<Arc<ChunkCache>>,
     algo: CompressAlgo,
     scratch: Vec<u8>,
@@ -411,6 +427,7 @@ impl Encoder {
 
     pub fn new(algo: CompressAlgo) -> Self {
         Encoder {
+            big_lz4: big_lz4_setting(algo),
             fast: (algo == CompressAlgo::Mixed).then(|| Box::new(Self::new(CompressAlgo::Lz4))),
             algo,
             cache: None,
@@ -423,6 +440,29 @@ impl Encoder {
             size: 0,
             fed: 0,
         }
+    }
+
+    /// The encoder that should handle a file of `size` bytes: the fast
+    /// (LZ4) one when the big-file tier applies, else `self`.
+    ///
+    /// EXPERIMENT ONLY: the unsafe reborrow papers over a borrow-checker
+    /// limitation (conditional field borrow then `self` is unproven); the
+    /// access paths are mutually exclusive, so it is sound here.
+    pub fn for_size(&mut self, size: u64) -> &mut Encoder {
+        // Nesting kept (not `&& let`): the field borrow must not span the
+        // trailing `self` return; that is the whole point here.
+        #[expect(clippy::collapsible_if, reason = "see above")]
+        if self.big_lz4 != 0 && size >= self.big_lz4 as u64 {
+            if let Some(f) = self.fast.as_mut() {
+                let p: *mut Encoder = std::ptr::from_mut::<Encoder>(f.as_mut());
+                // SAFETY: the `self.fast` path and the `self` path are
+                // mutually exclusive per file, so exactly one `&mut` alias
+                // is ever live; the raw pointer only severs a
+                // borrow-checker limitation, not any real aliasing.
+                return unsafe { &mut *p };
+            }
+        }
+        self
     }
 
     /// Start a file of `size` bytes.
@@ -535,6 +575,12 @@ impl Encoder {
         data: &[u8],
         arena: &mut Vec<u8>,
     ) -> Result<ArenaPrepared> {
+        if self.big_lz4 != 0
+            && data.len() >= self.big_lz4
+            && let Some(fast) = &mut self.fast
+        {
+            return fast.prepare_into_arena(data, arena);
+        }
         if let Some(fast) = &mut self.fast {
             // Allow tabs, newlines and carriage returns. Tolerate some
             // non-ASCII bytes in comments. Compression still has to save a block.

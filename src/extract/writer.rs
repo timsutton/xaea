@@ -258,6 +258,7 @@ impl Writer {
         if let Some(e) = self.enc.as_mut()
             && size > 0
         {
+            let e = e.for_size(size);
             e.begin(size);
             let mut plain_fd: Option<File> = None;
             let mut off = 0u64;
@@ -267,7 +268,7 @@ impl Writer {
                 if let Some(ref f) = plain_fd {
                     Self::pwrite_all(f, bytes, off)?;
                 } else {
-                    let e = self.enc.as_mut().unwrap();
+                    let e = self.enc.as_mut().unwrap().for_size(size);
                     let keep = prof::time(C::WCompress, || e.push(bytes))
                         .with_context(|| format!("compress {}", path.display()))?;
                     if !keep {
@@ -287,7 +288,7 @@ impl Writer {
                             let _ = preallocate(&f, pre);
                             pre = 0;
                         }
-                        let e = self.enc.as_mut().unwrap();
+                        let e = self.enc.as_mut().unwrap().for_size(size);
                         prof::time(C::WStore, || e.spill(&f))
                             .with_context(|| format!("write {}", path.display()))?;
                         plain_fd = Some(f);
@@ -309,7 +310,7 @@ impl Writer {
             if !fresh {
                 chmod = Some(mode);
             }
-            let e = self.enc.as_mut().unwrap();
+            let e = self.enc.as_mut().unwrap().for_size(size);
             let outcome = prof::time(C::WStore, || e.finish(&f, chmod, fresh))
                 .with_context(|| format!("store compressed {}", path.display()))?;
             if outcome != decmpfs::Outcome::Compressed {
