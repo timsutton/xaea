@@ -57,16 +57,16 @@ Xcode 27.3 Release Candidate archive (2.02 GiB compressed → 9.72 GiB payload,
 
 | tool / options | MacBook Pro M4 Max (16c / 128 GB) | Mac mini M4 Pro (14c / 64 GB) | usage on disk |
 |---|---:|---:|---:|
-| `xaea --compress-algo=lzbitmap` (full verification) | 6.7 s | 8.4 s | 3.86 GiB |
-| `xaea --compress-algo=lz4 --no-checksums` | 5.4 s | 6.8 s | 4.64 GiB |
-| `xaea --no-compress` | 4.8 s | 6.0 s | 10.00 GiB |
-| Apple's `archiveutil extractXcodeAEA` | 38.1 s | 36.6 s | 3.90 GiB |
+| `xaea` (defaults, full verification) | 6.6 s | 7.8 s | 3.90 GiB |
+| `xaea --compress-algo=lz4 --no-checksums` (faster) | 5.6 s | 6.7 s | 4.64 GiB |
+| `xaea --compress-algo=lzfse` (smaller) | 9.4 s | 10.8 s | 3.59 GiB |
+| Apple's `archiveutil extractXcodeAEA` | 38.6 s | 37.6 s | 3.90 GiB |
 
 **TL;DR**: `xaea` produces the same result as `archiveutil` roughly **5–6× faster**.
 
 * **`--compress-algo=lz4 --no-checksums`** is the fastest option that still uses APFS compression: `lz4` (falls back to `lzbitmap` on older macOS) uses ~20% more disk space than `lzbitmap` (still >50% smaller than uncompressed), and `--no-checksums` skips only the post-decompression SHA-256 pass while still verifying the signature, certificate chain, and HMACs over every compressed byte on disk.
 * **`--no-compress`** skips APFS compression for even faster extraction at ~2.6× the disk usage (adding `--no-checksums` reaches 4.5 s on M4 Max / 5.7 s on M4 Pro).
-* **`--compress-algo=lzfse`** optimizes for minimum disk space (3.59 GiB; 10.0 s on M4 Max / 11.6 s on M4 Pro). See [PERFORMANCE-NOTES.md](doc/PERFORMANCE-NOTES.md) for the full breakdown.
+* **`--compress-algo=lzfse`** optimizes for minimum disk space (3.59 GiB; 9.4 s on M4 Max / 10.8 s on M4 Pro). See [PERFORMANCE-NOTES.md](doc/PERFORMANCE-NOTES.md) for the full breakdown.
 
 ## More details
 
