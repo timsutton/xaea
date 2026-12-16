@@ -2,7 +2,7 @@
 
 xaea is a CLI that can extract the Xcode app from an [AEA archive](https://theapplewiki.com/wiki/Apple_Encrypted_Archive) about 5 times faster than the built-in tools on macOS. It's written in Rust and runs on both macOS and Linux.
 
-Apple will distribute Xcode on [developer.apple.com](https://developer.apple.com/download/all/) exclusively as an AEA archive [after the release of Xcode 27.3](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes#Xcode-AEA).
+Apple now distributes Xcode on [developer.apple.com](https://developer.apple.com/download/all/) as an [AEA archive](https://theapplewiki.com/wiki/Apple_Encrypted_Archive). [Xcode 27.3 is the final release supporting the `.xip` format](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes#Xcode-AEA), so subsequent releases will be AEA-exclusive.
 
 This project is inspired by Saagar Jha's [unxip](https://github.com/saagarjha/unxip), and aims to make its LZMA decoding and file-writing tasks as performant as possible, while keeping the space-saving benefits of APFS compression (on macOS) and file integrity features of the AEA format.
 
@@ -38,21 +38,21 @@ Run `xaea -h` for full usage instructions, but here are some examples:
 
 ```sh
 # Extract into the current directory
-xaea extract Xcode_27.3_beta_2.aea
+xaea extract Xcode_27.3.aea
 
 # ...or into a given directory
-xaea extract Xcode_27.3_beta_2.aea /Applications
+xaea extract Xcode_27.3.aea /Applications
 
 # Inspect + fully verify (MACs, checksums, signature chain)
-xaea inspect Xcode_27.3_beta_2.aea --verify
+xaea inspect Xcode_27.3.aea --verify
 
 # Dump a single file from the archive to stdout
-xaea cat Xcode_27.3_beta_2.aea Xcode-beta.app/Contents/Info.plist | plutil -p -
+xaea cat Xcode_27.3.aea Xcode.app/Contents/Info.plist | plutil -p -
 ```
 
 ## Benchmarks
 
-Xcode 27.3 Release Candidate archive (2.02 GiB compressed → 9.72 GiB payload,
+Xcode 27.3 archive (2.02 GiB compressed → 9.72 GiB payload,
 30,087 dirs / 126,208 files / 11,257 links), mean of 5 runs after warmup:
 
 | tool / options | MacBook Pro M4 Max (16c / 128 GB) | Mac mini M4 Pro (14c / 64 GB) | usage on disk |
