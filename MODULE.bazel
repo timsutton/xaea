@@ -1,0 +1,37 @@
+module(name = "xaea")
+
+bazel_dep(name = "rules_rs", version = "0.2.6")
+bazel_dep(name = "llvm", version = "0.8.27")
+
+# Match the Rust version used by Cargo CI.
+RUST_VERSION = "1.100.0"
+
+toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+toolchains.toolchain(
+    edition = "2024",
+    version = RUST_VERSION,
+)
+use_repo(toolchains, "default_rust_toolchains")
+
+# rust_test_suite is not re-exported by rules_rs, so load it from the patched
+# rules_rust repository that rules_rs provisions.
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+register_toolchains("@default_rust_toolchains//...")
+
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    incompatible_no_root_alias_targets = True,
+    incompatible_no_root_crate_data = True,
+    platform_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+    ],
+)
+use_repo(crate, "crates")
