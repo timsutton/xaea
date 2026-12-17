@@ -64,6 +64,8 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         prealloc: args.prealloc,
         #[cfg(target_os = "macos")]
         dedup: args.dedup,
+        #[cfg(target_os = "macos")]
+        base: args.base.clone(),
         verify: !args.no_verify,
         checksums: !args.no_verify && !args.no_checksums,
         decoder: args.decoder,
@@ -85,7 +87,8 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
             "compress_algo": st.compress_algo.map(CompressAlgo::name),
             "seconds": secs, "mib_per_s": rate,
         });
-        if args.dedup {
+        let show_cloned = args.dedup || !args.base.is_empty();
+        if show_cloned {
             summary["cloned"] = st.cloned.into();
         }
         println!("{summary}");
@@ -94,7 +97,7 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
             Some(algo) => format!(", {}", algo.name()),
             None => String::new(),
         };
-        let clone_note = if args.dedup && !args.dry_run {
+        let clone_note = if (args.dedup || !args.base.is_empty()) && !args.dry_run {
             format!(", {} cloned", st.cloned)
         } else {
             String::new()

@@ -82,6 +82,8 @@ pub(super) struct Writer {
     pub(super) refused: u64,
     #[cfg(target_os = "macos")]
     pub(super) dedup: Option<super::dedup::Worker>,
+    #[cfg(target_os = "macos")]
+    pub(super) base: Option<super::base::Worker>,
 }
 
 impl Writer {
@@ -103,6 +105,8 @@ impl Writer {
             refused: 0,
             #[cfg(target_os = "macos")]
             dedup: None,
+            #[cfg(target_os = "macos")]
+            base: None,
         }
     }
 
@@ -149,14 +153,29 @@ impl Writer {
         self.prepared.clear();
         self.prepared.reserve(batch.len());
         #[cfg(target_os = "macos")]
+        if let Some(base) = &mut self.base {
+            base.begin_batch(batch.len());
+        }
+        #[cfg(target_os = "macos")]
         if let Some(dedup) = &mut self.dedup {
             dedup.begin_batch(batch.len());
         }
 
-        // Pass 1: pure-CPU compression OUTSIDE `io_gate`.
+        // Pass 1: pure-CPU compression (and `--base` clone verification) OUTSIDE `io_gate`.
         for task in batch {
             if pool.is_aborted() {
                 return Ok(());
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(base) = &mut self.base
+                && let BatchTask::WriteFile {
+                    path, piece, mode, ..
+                } = task
+                && !piece.bytes().is_empty()
+                && base.prepare(self.prepared.len(), path, *mode, piece.bytes())
+            {
+                self.prepared.push(None);
+                continue;
             }
             #[cfg(target_os = "macos")]
             if let Some(dedup) = &mut self.dedup
@@ -200,18 +219,26 @@ impl Writer {
                 } => {
                     let bytes = piece.bytes();
                     #[cfg(target_os = "macos")]
-                    if let Some(dedup) = &mut self.dedup {
-                        if dedup.try_clone(i, &self.root, path, bytes) {
-                            continue;
-                        }
-                        // A predicted hit skipped encoding in pass 1.
-                        if self.prepared[i].is_none()
-                            && !bytes.is_empty()
-                            && let Some(enc) = &mut self.enc
-                        {
-                            self.prepared[i] =
-                                Some(enc.prepare_into_arena(bytes, &mut self.batch_arena)?);
-                        }
+                    if let Some(base) = &mut self.base
+                        && base.try_publish(i, &self.root, path)
+                    {
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(dedup) = &mut self.dedup
+                        && dedup.try_clone(i, &self.root, path, bytes)
+                    {
+                        continue;
+                    }
+                    // A predicted `--base` or `--dedup` hit skipped encoding in pass 1.
+                    #[cfg(target_os = "macos")]
+                    if (self.base.is_some() || self.dedup.is_some())
+                        && self.prepared[i].is_none()
+                        && !bytes.is_empty()
+                        && let Some(enc) = &mut self.enc
+                    {
+                        self.prepared[i] =
+                            Some(enc.prepare_into_arena(bytes, &mut self.batch_arena)?);
                     }
                     let file = self.store_file(path, *mode, bytes, *prealloc, self.prepared[i])?;
                     #[cfg(target_os = "macos")]
@@ -255,6 +282,127 @@ impl Writer {
             prealloc,
             rx,
         } = task;
+        #[cfg(target_os = "macos")]
+        if self.base.is_some() && size > 0 {
+            return self.run_stream_with_base(&path, mode, size, prealloc, &rx, io_gate, pool);
+        }
+        self.run_stream_write(&path, mode, size, prealloc, None, None, &rx, io_gate, pool)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors unpacked StreamTask fields plus io_gate/pool"
+    )]
+    fn run_stream_with_base(
+        &mut self,
+        path: &Path,
+        mode: u32,
+        size: u64,
+        prealloc: u64,
+        rx: &Receiver<Piece>,
+        io_gate: Option<&IoGate>,
+        pool: &SharedPool,
+    ) -> Result<()> {
+        let Some(first_piece) = Self::recv_piece(rx, pool) else {
+            return Ok(());
+        };
+        let sc = self
+            .base
+            .as_mut()
+            .unwrap()
+            .begin_stream(path, mode, size, first_piece.bytes());
+        let Some(mut sc) = sc else {
+            return self.run_stream_write(
+                path,
+                mode,
+                size,
+                prealloc,
+                None,
+                Some(first_piece),
+                rx,
+                io_gate,
+                pool,
+            );
+        };
+        while let Some(piece) = Self::recv_piece(rx, pool) {
+            let matched = self
+                .base
+                .as_mut()
+                .unwrap()
+                .verify_stream_piece(&mut sc, piece.bytes());
+            if !matched {
+                return self.run_stream_write(
+                    path,
+                    mode,
+                    size,
+                    prealloc,
+                    Some(&mut sc),
+                    Some(piece),
+                    rx,
+                    io_gate,
+                    pool,
+                );
+            }
+        }
+        if pool.is_aborted() {
+            return Ok(());
+        }
+        if sc.verified_bytes() == size {
+            let published = {
+                let _permit = io_gate.map(IoGate::acquire);
+                let base = self.base.as_ref().unwrap().base();
+                sc.publish(base, &self.root, path)
+            };
+            match published {
+                Ok(()) => return Ok(()),
+                Err(mut sc) => {
+                    return self.run_stream_write(
+                        path,
+                        mode,
+                        size,
+                        prealloc,
+                        Some(&mut sc),
+                        None,
+                        rx,
+                        io_gate,
+                        pool,
+                    );
+                }
+            }
+        }
+        // Stream ended early without abort (parser will report short blob);
+        // replay verified bytes so the normal path remains consistent.
+        self.run_stream_write(
+            path,
+            mode,
+            size,
+            prealloc,
+            Some(&mut sc),
+            None,
+            rx,
+            io_gate,
+            pool,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors unpacked StreamTask fields plus optional replay prefix and first piece"
+    )]
+    fn run_stream_write(
+        &mut self,
+        path: &Path,
+        mode: u32,
+        size: u64,
+        prealloc: u64,
+        #[cfg(target_os = "macos")] replay: Option<&mut super::base::StreamClone>,
+        #[cfg(not(target_os = "macos"))] _replay: Option<&mut ()>,
+        pending_piece: Option<Piece>,
+        rx: &Receiver<Piece>,
+        io_gate: Option<&IoGate>,
+        pool: &SharedPool,
+    ) -> Result<()> {
         if let Some(e) = self.enc.as_mut()
             && size > 0
         {
@@ -262,18 +410,17 @@ impl Writer {
             let mut plain_fd: Option<File> = None;
             let mut off = 0u64;
             let mut pre = prealloc;
-            while let Some(piece) = Self::recv_piece(&rx, pool) {
-                let bytes = piece.bytes();
+            let mut push_chunk = |w: &mut Writer, bytes: &[u8]| -> Result<()> {
                 if let Some(ref f) = plain_fd {
                     Self::pwrite_all(f, bytes, off)?;
                 } else {
-                    let e = self.enc.as_mut().unwrap();
+                    let e = w.enc.as_mut().unwrap();
                     let keep = prof::time(C::WCompress, || e.push(bytes))
                         .with_context(|| format!("compress {}", path.display()))?;
                     if !keep {
                         let _permit = io_gate.map(IoGate::acquire);
-                        let (open_mode, mut chmod) = self.plan_mode(mode, false);
-                        let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+                        let (open_mode, mut chmod) = w.plan_mode(mode, false);
+                        let (f, fresh) = w.open_file_rel(path, open_mode)?;
                         if !fresh {
                             chmod = Some(mode);
                         }
@@ -287,13 +434,25 @@ impl Writer {
                             let _ = preallocate(&f, pre);
                             pre = 0;
                         }
-                        let e = self.enc.as_mut().unwrap();
+                        let e = w.enc.as_mut().unwrap();
                         prof::time(C::WStore, || e.spill(&f))
                             .with_context(|| format!("write {}", path.display()))?;
                         plain_fd = Some(f);
                     }
                 }
                 off += bytes.len() as u64;
+                Ok(())
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(sc) = replay {
+                let mut scratch = Vec::new();
+                sc.replay_prefix(&mut scratch, |chunk| push_chunk(self, chunk))?;
+            }
+            if let Some(piece) = pending_piece {
+                push_chunk(self, piece.bytes())?;
+            }
+            while let Some(piece) = Self::recv_piece(rx, pool) {
+                push_chunk(self, piece.bytes())?;
             }
             if pool.is_aborted() {
                 return Ok(());
@@ -305,7 +464,7 @@ impl Writer {
             // All chunks encoded! Now acquire APFS permit and create + store + close back-to-back.
             let _permit = io_gate.map(IoGate::acquire);
             let (open_mode, mut chmod) = self.plan_mode(mode, true);
-            let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+            let (f, fresh) = self.open_file_rel(path, open_mode)?;
             if !fresh {
                 chmod = Some(mode);
             }
@@ -330,7 +489,7 @@ impl Writer {
         // Plain mode streaming file.
         let _permit = io_gate.map(IoGate::acquire);
         let (open_mode, mut chmod) = self.plan_mode(mode, false);
-        let (f, fresh) = self.open_file_rel(&path, open_mode)?;
+        let (f, fresh) = self.open_file_rel(path, open_mode)?;
         if !fresh {
             chmod = Some(mode);
         }
@@ -344,7 +503,21 @@ impl Writer {
             let _ = preallocate(&f, prealloc);
         }
         let mut off = 0u64;
-        while let Some(piece) = Self::recv_piece(&rx, pool) {
+        #[cfg(target_os = "macos")]
+        if let Some(sc) = replay {
+            let mut scratch = Vec::new();
+            sc.replay_prefix(&mut scratch, |chunk| {
+                Self::pwrite_all(&f, chunk, off)?;
+                off += chunk.len() as u64;
+                Ok(())
+            })?;
+        }
+        if let Some(piece) = pending_piece {
+            let bytes = piece.bytes();
+            Self::pwrite_all(&f, bytes, off)?;
+            off += bytes.len() as u64;
+        }
+        while let Some(piece) = Self::recv_piece(rx, pool) {
             let bytes = piece.bytes();
             Self::pwrite_all(&f, bytes, off)?;
             off += bytes.len() as u64;

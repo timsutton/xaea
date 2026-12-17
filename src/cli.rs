@@ -110,6 +110,15 @@ pub struct ExtractArgs {
     #[cfg_attr(target_os = "macos", arg(long))]
     #[cfg_attr(not(target_os = "macos"), arg(skip))]
     pub dedup: bool,
+    /// Extract incrementally against one or more existing trees (e.g.
+    /// `/Applications` or previous `Xcode.app` bundles) by cloning
+    /// unchanged files on APFS (macOS only). May be repeated; bases are
+    /// searched in order. Cloned files are verified byte-for-byte, remain
+    /// independently editable, and fall back to ordinary writes if
+    /// modified or missing.
+    #[cfg_attr(target_os = "macos", arg(long, value_name = "DIR"))]
+    #[cfg_attr(not(target_os = "macos"), arg(skip))]
+    pub base: Vec<PathBuf>,
     /// Store files using APFS compression (default on macOS)
     #[arg(long, overrides_with = "no_compress")]
     pub compress: bool,
