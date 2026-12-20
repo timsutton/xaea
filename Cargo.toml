@@ -32,7 +32,7 @@ libc = "0.2"
 # (`native-crypto`) rather than the default AWS-LC C library. Pinned to =0.12.2
 # while [patch.crates-io] applies our ARM64 decoder fork so lockfile updates
 # cannot silently bypass the patch to a newer 0.12.x release.
-lzma-turbo = { version = "=0.12.2", default-features = false, features = ["std", "asm", "xz", "native-crypto"] }
+lzma-turbo = { version = "=0.12.4", default-features = false, features = ["std", "asm", "xz", "native-crypto"] }
 signature = "3"
 ecdsa = "0.17"
 # Verify-only: std + DER encoding + pkcs1v15 (digests come from our own sha2;

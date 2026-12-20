@@ -234,9 +234,9 @@ dependencies = [
 
 [[package]]
 name = "crc-turbo"
-version = "1.11.2"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbcde4e0db1258357b16be023e12dcdf7ce42c8b7aa5d6d52134943002e0bcd1"
+checksum = "b973af6315ecc0b0851777bea276f27b8d65c615ab4938047d589f476e45894e"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -574,8 +574,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.2"
-source = "git+https://github.com/timsutton/lzma-turbo?branch=arm64-lzma-fast-match-litm#6c30a959bd3582cc59c6447c1d2dc2385128f1f0"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae1a6cf5bcd6d6c2f55053d7cf5ce039d9ca6f18a6c80d36416fa0f222fda38"
 dependencies = [
  "crc-turbo",
  "sha2",
@@ -1190,3 +1191,8 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "lzma-turbo"
+version = "0.12.2"
+source = "git+https://github.com/timsutton/lzma-turbo?branch=arm64-lzma-fast-match-litm#6c30a959bd3582cc59c6447c1d2dc2385128f1f0"
