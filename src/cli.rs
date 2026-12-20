@@ -104,18 +104,23 @@ pub struct ExtractArgs {
     /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
-    /// Save space with independent APFS clones (macOS only). Repeat to combine sources.
-    ///
-    /// archive: reuse identical files within this extraction (may slow extraction).
-    ///
-    /// installed-xcodes: find Xcodes via Spotlight on the output volume.
-    ///
-    /// all: combine archive and installed-xcodes. Both all and installed-xcodes require Spotlight indexing.
-    ///
-    /// DIR: use an existing bundle or directory on the output volume. Parent directories
-    /// such as /Applications are searched for immediate Xcode*.app children, newest first.
-    /// Explicit paths need no Spotlight. Existing trees are tried in order before archive matches.
-    #[cfg_attr(target_os = "macos", arg(long, value_name = "SOURCE"))]
+    #[cfg_attr(
+        target_os = "macos",
+        arg(
+            long,
+            value_name = "SOURCE",
+            help = "\
+Save space with independent APFS clones (macOS only). Repeat to combine sources.
+
+Possible values:
+- archive:          Reuse identical files within this extraction (may slow extraction)
+- installed-xcodes: Find Xcodes on the output volume (requires Spotlight indexing)
+- all:              Combine archive and installed-xcodes (requires Spotlight indexing)
+- <DIR>:            Use a bundle or directory on the output volume without Spotlight. Search only immediate Xcode*.app children of parent directories such as /Applications, newest first.
+
+Existing trees are tried in argument order before archive matches."
+        )
+    )]
     #[cfg_attr(not(target_os = "macos"), arg(skip))]
     pub dedup_from: Vec<PathBuf>,
     /// Store files using APFS compression (default on macOS)
