@@ -1,5 +1,5 @@
 //! Opt-in APFS incremental extraction against one or more existing base trees
-//! (`--base`).
+//! (`--dedup-from`).
 //!
 //! For files at or above [`DEFAULT_MIN_BYTES`] (128 KiB), looks up the matching
 //! relative path across the configured base trees (in order, accounting for
@@ -13,6 +13,7 @@
 //! error falls back transparently to the next candidate base or the normal
 //! encode/write path.
 
+use super::sources::{is_xcode, xcode_name};
 use crate::decmpfs::CompressAlgo;
 use anyhow::{Context, Result, bail};
 use std::cmp::Ordering;
@@ -34,7 +35,7 @@ use tempfile::{Builder, TempDir};
 /// source file when running with superuser privileges.
 const CLONE_NOOWNERCOPY: u32 = 0x0002;
 
-/// Minimum file size (128 KiB) eligible for cloning from `--base`.
+/// Minimum file size (128 KiB) eligible for cloning from `--dedup-from`.
 ///
 /// Below 128 KiB, APFS clone + verify + rename syscall overhead exceeds the
 /// cost of writing small files directly. At 128 KiB, incremental extraction
@@ -301,8 +302,9 @@ fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// Pre-extraction snapshot of a direct child directory (or symlink to one)
-/// inside a `--base` directory.
+/// inside a `--dedup-from` directory.
 struct ChildDir {
+    xcode: bool,
     name: OsString,
     path: PathBuf,
     dev_ino: (u64, u64),
@@ -310,10 +312,10 @@ struct ChildDir {
     is_real_dir: bool,
 }
 
-/// Pre-extraction snapshot of one `--base <DIR>` argument.
+/// Pre-extraction snapshot of one `--dedup-from <DIR>` argument.
 ///
 /// Snapshotting before extraction starts ensures that extracting directly into
-/// a directory also passed as `--base` (e.g. `xaea x --base /Applications
+/// a directory also passed as `--dedup-from` (e.g. `xaea x --dedup-from /Applications
 /// Xcode.aea /Applications`) never mistakes the newly created output bundle
 /// for a base candidate.
 struct BaseSource {
@@ -344,9 +346,7 @@ pub(super) struct BaseTree {
 impl BaseTree {
     /// Validate `base_dirs` and prepare a private staging root on `out_root`.
     ///
-    /// Bases on a different volume than `out_root` are warned about and
-    /// skipped. Returns `Ok(None)` if `base_dirs` is empty or no base resides
-    /// on the same volume as `out_root`.
+    /// Recheck the actual output device after creating the destination.
     pub(super) fn new(
         base_dirs: &[PathBuf],
         out_root: &Path,
@@ -364,14 +364,14 @@ impl BaseTree {
         if base_dirs.is_empty() {
             return Ok(None);
         }
-        // Validate every `--base` argument up front before checking volumes or
+        // Validate every `--dedup-from` argument up front before checking volumes or
         // creating staging directories.
         let mut validated = Vec::with_capacity(base_dirs.len());
         for base_dir in base_dirs {
             let meta = std::fs::metadata(base_dir)
-                .with_context(|| format!("--base {}", base_dir.display()))?;
+                .with_context(|| format!("--dedup-from {}", base_dir.display()))?;
             if !meta.is_dir() {
-                bail!("--base {} is not a directory", base_dir.display());
+                bail!("--dedup-from {} is not a directory", base_dir.display());
             }
             validated.push((base_dir, meta));
         }
@@ -382,13 +382,16 @@ impl BaseTree {
         let out_dev_ino = (out_dev, out_meta.ino());
 
         let mut sources = Vec::new();
+        let mut seen_sources = HashSet::new();
         for (base_dir, base_meta) in validated {
             if base_meta.dev() != out_dev {
-                eprintln!(
-                    "warning: --base {} is on a different volume than {}; skipping",
+                bail!(
+                    "--dedup-from {} is on a different volume than {}",
                     base_dir.display(),
                     out_root.display()
                 );
+            }
+            if !seen_sources.insert((base_meta.dev(), base_meta.ino())) {
                 continue;
             }
             let mut child_dirs = Vec::new();
@@ -409,6 +412,7 @@ impl BaseTree {
                     {
                         let is_real_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
                         child_dirs.push(ChildDir {
+                            xcode: xcode_name(&name) && is_xcode(&path),
                             name,
                             path,
                             dev_ino: (meta.dev(), meta.ino()),
@@ -502,17 +506,20 @@ impl BaseTree {
             }
         };
 
+        let xcode = xcode_name(top);
         for src in &self.sources {
+            // Xcode parents use only verified candidates, even for an exact
+            // name or a lone child. Sort all versions together by mtime.
             // 1. Exact top-level match (`base/<top>` existed before extraction).
             let mut had_exact = false;
             for child in &src.child_dirs {
-                if child.name.as_os_str() == top {
+                if !xcode && child.name.as_os_str() == top {
                     had_exact = true;
                     push_unique(child.dev_ino, child.path.clone());
                 }
             }
 
-            // 2. `base` itself is a renamed bundle root (e.g. `--base
+            // 2. `base` itself is a renamed bundle root (e.g. `--dedup-from
             //    /Applications/Xcode-beta.app`, where `base/Contents` exists).
             if !had_exact {
                 let is_direct_root = match second_dir {
@@ -526,7 +533,7 @@ impl BaseTree {
 
             // 3. `base` contains a single non-hidden directory child (handles
             //    arbitrary renames like `T` -> `renamed-dir`).
-            if src.non_hidden_count == 1 && src.child_dirs.len() == 1 {
+            if !xcode && src.non_hidden_count == 1 && src.child_dirs.len() == 1 {
                 let child = &src.child_dirs[0];
                 let has_second = second_dir.is_none_or(|s| {
                     !s.is_empty() && std::fs::symlink_metadata(child.path.join(s)).is_ok()
@@ -545,8 +552,12 @@ impl BaseTree {
                 .child_dirs
                 .iter()
                 .filter(|child| {
-                    child.name.as_os_str() != top
-                        && bundle_family_matches(&child.name, top)
+                    let matches = if xcode {
+                        child.xcode
+                    } else {
+                        child.name.as_os_str() != top && bundle_family_matches(&child.name, top)
+                    };
+                    matches
                         && second_dir.is_none_or(|s| {
                             !s.is_empty() && std::fs::symlink_metadata(child.path.join(s)).is_ok()
                         })
@@ -891,7 +902,7 @@ impl Worker {
         true
     }
 
-    /// Pass 1 (outside `IoGate`): stage and fully verify a clone from `--base`.
+    /// Pass 1 (outside `IoGate`): stage and fully verify a clone from `--dedup-from`.
     /// Returns `true` if encoding should be skipped.
     pub(super) fn prepare(&mut self, i: usize, rel: &Path, mode: u32, bytes: &[u8]) -> bool {
         let size = bytes.len() as u64;
@@ -1112,6 +1123,13 @@ mod tests {
         (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect()
     }
 
+    fn make_app(dir: &Path, id: &str) {
+        fs::create_dir_all(dir.join("Contents")).unwrap();
+        fs::write(dir.join("Contents/Info.plist"), format!(
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+        )).unwrap();
+    }
+
     fn staging_is_empty(base: &BaseTree) -> bool {
         for entry in fs::read_dir(base.staging.path()).unwrap() {
             let p = entry.unwrap().path();
@@ -1135,7 +1153,7 @@ mod tests {
         fs::write(&base_file, &data).unwrap();
         fs::set_permissions(&base_file, Permissions::from_mode(0o644)).unwrap();
 
-        // Point `--base` directly at the renamed bundle (`Xcode-beta.app`).
+        // Point `--dedup-from` directly at the renamed bundle (`Xcode-beta.app`).
         let bt = Arc::new(
             BaseTree::new(&[base_root.join("Xcode-beta.app")], &out_root, None)
                 .unwrap()
@@ -1165,7 +1183,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base_parent = tmp.path().join("base_parent");
         let out_root = tmp.path().join("out");
-        fs::create_dir_all(base_parent.join("Xcode-beta.app/Contents")).unwrap();
+        make_app(&base_parent.join("Xcode-beta.app"), "com.apple.dt.Xcode");
         fs::create_dir_all(&out_root).unwrap();
 
         let data = make_payload(140 << 10);
@@ -1479,11 +1497,36 @@ mod tests {
     }
 
     #[test]
+    fn xcode_discovery_checks_even_lone_exact_matches_and_allows_explicit_renames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path();
+        let bundle = apps.join("Xcode.app");
+        make_app(&bundle, "org.example.Wrong");
+        let roots = |src: &Path| {
+            BaseTree::new(&[src.to_owned()], apps, None)
+                .unwrap()
+                .unwrap()
+                .roots_for(OsStr::new("Xcode.app"), Some(OsStr::new("Contents")))
+        };
+        assert!(roots(apps).is_empty());
+        let custom = apps.join("My IDE.app");
+        let beta = apps.join("xCoDeBeta.APP");
+        make_app(&custom, "com.apple.dt.Xcode");
+        make_app(&beta, "com.apple.dt.Xcode");
+        assert_eq!(&*roots(apps), &[beta]);
+        assert_eq!(&*roots(&custom), &[custom]);
+    }
+
+    #[test]
     fn scans_applications_style_parent_dedups_symlinks_and_ignores_output_bundle() {
         let tmp = tempfile::tempdir().unwrap();
         let apps = tmp.path().join("Applications");
-        fs::create_dir_all(apps.join("Xcode_26.5.app/Contents")).unwrap();
-        fs::create_dir_all(apps.join("Xcode_26.4.app/Contents")).unwrap();
+        make_app(&apps.join("Xcode_26.5.app"), "com.apple.dt.Xcode");
+        make_app(&apps.join("Xcode_26.4.app"), "com.apple.dt.Xcode");
+        make_app(&apps.join("Xcodes.app"), "org.example.Xcodes");
+        make_app(&apps.join("Xcode-old.app"), "org.example.Wrong");
+        make_app(&apps.join("Custom.app"), "com.apple.dt.Xcode");
+        make_app(&apps.join("Nested/Xcode.app"), "com.apple.dt.Xcode");
         fs::create_dir_all(apps.join("Safari.app/Contents")).unwrap();
         // Symlink alias like GitHub Actions runners create (`Xcode_26.5.0.app`).
         symlink(apps.join("Xcode_26.5.app"), apps.join("Xcode_26.5.0.app")).unwrap();
@@ -1496,7 +1539,7 @@ mod tests {
         fs::write(apps.join("Xcode_26.4.app/Contents/only4.bin"), &data_4).unwrap();
         fs::write(apps.join("Safari.app/Contents/safari.bin"), &safari_data).unwrap();
 
-        // Extract directly INTO `apps` while passing `--base apps`:
+        // Extract directly INTO `apps` while passing `--dedup-from apps`:
         // snapshot happens before `apps/Xcode.app` is created.
         let bt = Arc::new(
             BaseTree::new(std::slice::from_ref(&apps), &apps, None)

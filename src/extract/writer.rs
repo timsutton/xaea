@@ -161,7 +161,7 @@ impl Writer {
             dedup.begin_batch(batch.len());
         }
 
-        // Pass 1: pure-CPU compression (and `--base` clone verification) OUTSIDE `io_gate`.
+        // Pass 1: pure-CPU compression (and `--dedup-from` clone verification) OUTSIDE `io_gate`.
         for task in batch {
             if pool.is_aborted() {
                 return Ok(());
@@ -230,7 +230,7 @@ impl Writer {
                     {
                         continue;
                     }
-                    // A predicted `--base` or `--dedup` hit skipped encoding in pass 1.
+                    // A predicted `--dedup-from` or `--dedup-from archive` hit skipped encoding in pass 1.
                     #[cfg(target_os = "macos")]
                     if (self.base.is_some() || self.dedup.is_some())
                         && self.prepared[i].is_none()

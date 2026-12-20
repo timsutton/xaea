@@ -24,12 +24,7 @@ fn every_shell_generates_a_script() {
             assert!(!script.contains("mixed"), "{shell}");
         }
         assert_eq!(
-            script.contains("dedup"),
-            cfg!(target_os = "macos"),
-            "{shell}"
-        );
-        assert_eq!(
-            script.contains("--base") || script.contains("-l base"),
+            script.contains("dedup-from"),
             cfg!(target_os = "macos"),
             "{shell}"
         );

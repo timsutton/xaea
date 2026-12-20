@@ -1489,7 +1489,12 @@ scripts/bench_k8s.py --fs xfs fixtures/Xcode_27.3_beta_2.aea 'w4=-w 4' 'w8=-w 8'
 scripts/bench_k8s.py --stats Xcode_27.3_beta_2.aea
 ```
 
-## Incremental APFS extraction (`--base <DIR>`)
+## Incremental APFS extraction (`--dedup-from <DIR>`)
+
+`--dedup-from archive` is the intra-archive mode called `--dedup` in earlier
+benchmarks. `installed-xcodes` queries Spotlight on the destination volume;
+`all` enables both. Explicit paths bypass Spotlight. The measurements below
+used the original `--base` prototype, before Spotlight and bundle ID checks.
 
 On macOS/APFS, consecutive Xcode releases share a large fraction of unchanged
 files. Measuring overlap between `Xcode_27.3_beta_2.aea` (`Xcode-beta.app`)
@@ -1502,8 +1507,8 @@ M4 Max showed:
   4.143 / 9.717 GiB logical (42.6%), 1.780 / 3.899 GiB physical (45.7%).
 * **Cross-path content match** (renamed/moved identical files): only 40 extra
   files (0.006 GiB logical, 0.16% of matchable bytes). Because exact relative
-  path captures 99.84% of all matchable bytes, `--base` uses direct O(1)
-  path lookup with zero startup directory-walk overhead.
+  path captures 99.84% of all matchable bytes, `--dedup-from` uses direct O(1)
+  path lookup without recursively indexing the source tree.
 * **Size distribution of unchanged files**: files ≥ 128 KiB are only 3,895
   files (3.4% of unchanged files) yet account for ~66% of unchanged physical
   bytes (1.15 GiB); files < 64 KiB are ~109k files whose clone + verify +
@@ -1517,16 +1522,17 @@ M4 Max showed:
 
 For files ≥ 128 KiB (`DEFAULT_MIN_BYTES`), each worker:
 
-1. Resolves the archive-relative path against one or more `--base` roots in
+1. Resolves the archive-relative path against one or more `--dedup-from` roots in
    order (handling exact matches, pointing directly at a renamed bundle like
    `Xcode-beta.app`, or pointing at a parent directory such as `/Applications`
-   containing multiple sibling bundles). Each `--base` directory is snapshotted
+   containing multiple sibling bundles). Each `--dedup-from` directory is snapshotted
    once up front before extraction writes into the output directory so
-   extracting directly into `--base` (e.g. `xaea x --base /Applications
+   extracting directly into `--dedup-from` (e.g. `xaea x --dedup-from /Applications
    Xcode.aea /Applications`) never matches the new output bundle. Within a
-   parent directory, sibling bundles are filtered by bundle family prefix and
-   extension (so `Xcode*.app` matches `Xcode.app`, `Xcode-beta.app`, and
-   `Xcode_26.5.app` while skipping unrelated apps), deduplicated by `(dev,
+   parent directory, Xcode discovery considers only immediate `Xcode*.app`
+   children (case-insensitive) with bundle ID `com.apple.dt.Xcode`.
+   Explicit bundles and Spotlight results can have arbitrary names.
+   Candidates are deduplicated by `(dev,
    ino)` to avoid checking symlink aliases twice, and ordered newest `mtime`
    first (breaking ties by real directory before symlink, then descending
    natural stem order).
@@ -1567,9 +1573,9 @@ default `mixed`, median / mean across 5 alternating rounds):
 | Mode | Wall (median / mean) | User CPU (mean) | Sys CPU (mean) | Peak RSS (mean) | Cloned |
 |------|---------------------:|----------------:|---------------:|----------------:|-------:|
 | Stock (`mixed`) | 6.82 s / 6.76 s | 71.83 s | 17.95 s | 2,620 MiB | — |
-| `--base` Beta 2 (128 KiB, default) | 6.76 s / 6.73 s | 65.92 s | 21.29 s | 2,611 MiB | 3,895 |
-| `--base` Beta 2 (64 KiB) | 6.93 s / 6.85 s | 65.13 s | 22.43 s | 2,611 MiB | 6,960 |
-| `--base` RC (64 KiB) | 5.84 s / 5.82 s | 50.25 s | 23.77 s | 1,893 MiB | 10,108 |
+| `--dedup-from` Beta 2 (128 KiB, default) | 6.76 s / 6.73 s | 65.92 s | 21.29 s | 2,611 MiB | 3,895 |
+| `--dedup-from` Beta 2 (64 KiB) | 6.93 s / 6.85 s | 65.13 s | 22.43 s | 2,611 MiB | 6,960 |
+| `--dedup-from` RC (64 KiB) | 5.84 s / 5.82 s | 50.25 s | 23.77 s | 1,893 MiB | 10,108 |
 
 128 KiB was chosen as the default threshold: it beats stock wall time in every
 round on Beta 2 → RC (saving ~6 s user CPU) while keeping 94% of the 64 KiB
@@ -1593,9 +1599,9 @@ and 1 is missing):
 | Mode | Wall (median / mean / min) | Cloned |
 |------|---------------------------:|-------:|
 | Stock (`mixed`) | 6.557 s / 6.565 s / 6.455 s | — |
-| 1-base (`--base Xcode_27.3_beta_2.app`) | 6.570 s / 6.518 s / 6.315 s | 3,895 |
+| 1-base (`--dedup-from Xcode_27.3_beta_2.app`) | 6.570 s / 6.518 s / 6.315 s | 3,895 |
 | 5-base (4 empty miss + Beta 2) | 6.483 s / 6.481 s / 6.364 s | 3,895 |
-| 5-base (`--base <apps>`, 5 full Beta 2 clones + symlink alias + 3 unrelated `.app`s) | 6.998 s / 6.939 s / 6.824 s | 3,895 |
+| 5-base (`--dedup-from <apps>`, 5 full Beta 2 clones + symlink alias + 3 unrelated `.app`s) | 6.998 s / 6.939 s / 6.824 s | 3,895 |
 
 Checking 4 older bundles that miss via `ENOENT` added zero measurable wall
 time. The 5-full-clone stress test (worst case where every one of the 1,838
@@ -1603,6 +1609,6 @@ same-size modified files opens and probes across all 5 bundles) added ~0.37 s
 (+5.7%) over stock; shrinking the tail probe from 32 KiB to 4 KiB regressed
 this case to 7.204 s mean (+0.56 s) because Mach-O code signatures frequently
 have identical trailing 4 KiB padding, so the 32 KiB tail probe was kept.
-Extracting directly into the `--base` parent directory (`xaea extract --base
+Extracting directly into the `--dedup-from` parent directory (`xaea extract --dedup-from
 <apps> RC.aea <apps>`) cloned all 3,895 files without colliding with the new
 `Xcode.app` and passed `codesign --verify --deep --strict`.

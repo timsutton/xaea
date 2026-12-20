@@ -48,6 +48,8 @@ mod links;
 pub(crate) mod paths;
 mod pool;
 mod sink;
+#[cfg(target_os = "macos")]
+pub(crate) mod sources;
 mod status;
 mod writer;
 
@@ -391,21 +393,8 @@ fn extract_body(
         None
     };
     #[cfg(target_os = "macos")]
-    let base_tree = if !opts.base.is_empty() {
-        if opts.dry {
-            for base_dir in &opts.base {
-                let meta = std::fs::metadata(base_dir)
-                    .with_context(|| format!("--base {}", base_dir.display()))?;
-                ensure!(
-                    meta.is_dir(),
-                    "--base {} is not a directory",
-                    base_dir.display()
-                );
-            }
-            None
-        } else {
-            base::BaseTree::new(&opts.base, &opts.out, compress_algo)?.map(Arc::new)
-        }
+    let base_tree = if !opts.dry {
+        base::BaseTree::new(&opts.base, &opts.out, compress_algo)?.map(Arc::new)
     } else {
         None
     };

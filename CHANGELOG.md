@@ -5,17 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Changed
+
+* **Breaking (macOS):** Replace `extract --dedup` with `--dedup-from archive`. Repeat `--dedup-from` to reuse files from existing bundles or parent directories, or use `installed-xcodes` for Spotlight discovery on the output volume and `all` for both Spotlight and archive deduplication.
+
 ## 0.3.1 - 2026-12-12
 
 ### Added
 
-* On macOS, the new opt-in `extract --base <DIR>` (repeatable) extracts
-  incrementally against existing trees or parent directories such as
-  `/Applications` by cloning unchanged files ≥ 128 KiB on APFS after
-  byte-for-byte verification. On an M4 Max extracting Xcode 27.3 RC against
-  Beta 2, it saved 1.15 GiB (28.8%) of physical APFS disk space while matching
-  or slightly beating stock extraction speed (and saved 3.18 GiB / 79.9% while
-  running ~14% faster on a same-version re-extraction).
 * On macOS, the new opt-in `extract --dedup` stores duplicate files as
   independently editable APFS clones and may slow extraction. In one Xcode
   27.3 RC extraction with `lzbitmap` compression, it saved 413 MiB

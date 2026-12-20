@@ -104,21 +104,20 @@ pub struct ExtractArgs {
     /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
-    /// Save disk space by cloning duplicate files on APFS (macOS only).
-    /// Files remain independently editable. May slow extraction. Falls
-    /// back to ordinary writes when cloning is unavailable.
-    #[cfg_attr(target_os = "macos", arg(long))]
+    /// Save space with independent APFS clones (macOS only). Repeat to combine sources.
+    ///
+    /// archive: reuse identical files within this extraction (may slow extraction).
+    ///
+    /// installed-xcodes: find Xcodes via Spotlight on the output volume.
+    ///
+    /// all: combine archive and installed-xcodes. Both all and installed-xcodes require Spotlight indexing.
+    ///
+    /// DIR: use an existing bundle or directory on the output volume. Parent directories
+    /// such as /Applications are searched for immediate Xcode*.app children, newest first.
+    /// Explicit paths need no Spotlight. Existing trees are tried in order before archive matches.
+    #[cfg_attr(target_os = "macos", arg(long, value_name = "SOURCE"))]
     #[cfg_attr(not(target_os = "macos"), arg(skip))]
-    pub dedup: bool,
-    /// Extract incrementally against one or more existing trees (e.g.
-    /// `/Applications` or previous `Xcode.app` bundles) by cloning
-    /// unchanged files on APFS (macOS only). May be repeated; bases are
-    /// searched in order. Cloned files are verified byte-for-byte, remain
-    /// independently editable, and fall back to ordinary writes if
-    /// modified or missing.
-    #[cfg_attr(target_os = "macos", arg(long, value_name = "DIR"))]
-    #[cfg_attr(not(target_os = "macos"), arg(skip))]
-    pub base: Vec<PathBuf>,
+    pub dedup_from: Vec<PathBuf>,
     /// Store files using APFS compression (default on macOS)
     #[arg(long, overrides_with = "no_compress")]
     pub compress: bool,
