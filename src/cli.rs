@@ -116,7 +116,7 @@ Possible values:
 - archive:          Reuse identical files within this extraction (may slow extraction)
 - installed-xcodes: Find Xcodes on the output volume using Spotlight
 - all:              Combine archive and installed-xcodes
-- <DIR>:            Use a bundle or directory on the output volume without Spotlight. Search only immediate Xcode*.app children of parent directories such as /Applications, newest first.
+- <DIR>:            Use an Xcode bundle or search a directory like /Applications for Xcode*.app bundles, newest first
 
 Existing trees are tried in argument order before archive matches."
         )
