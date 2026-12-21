@@ -16,14 +16,14 @@ on:
     - cron: "23 6 * * *" # daily, 06:23 UTC
   pull_request:
     # Only changes that can affect speed; docs/tests-only PRs skip this.
-    paths: [src/**, Cargo.toml, Cargo.lock, .github/workflows/perf.yml]
+    paths: [src/**, Cargo.toml, Cargo.lock, .github/workflows/perf.yml, scripts/perf_ci.py]
   workflow_dispatch:
     inputs:
       runs:
         description: Timed runs per benchmark (hyperfine --runs)
         default: "5"
       max_seconds:
-        description: Override the time budget for mean `extract --dry-run` (seconds). Empty = per-CPU budget table in the Enforce step.
+        description: Override the time budget for mean `extract --dry-run` (seconds). Empty = per-CPU budget table in scripts/perf_ci.py.
         default: ""
       full_extract:
         description: Also benchmark a full on-disk extraction (needs ~11 GB free)
@@ -55,7 +55,7 @@ jobs:
       AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
       RUNS: ${{ inputs.runs || (github.event_name == 'schedule' && '5') || '3' }}
       # Manual workflow_dispatch override for extract --dry-run only. Effective
-      # budgets come from the single per-CPU BUDGET_S table in the Enforce step
+      # budgets come from the single per-CPU BUDGET_S table in scripts/perf_ci.py
       # (no repo variable or fallback chain that can silently drift).
       MAX_SECONDS_OVERRIDE: ${{ inputs.max_seconds }}
     steps:
@@ -140,21 +140,7 @@ jobs:
       - name: Summarize
         run: |
           SUMMARY=$(target/release/xaea extract "$AEA_FIXTURE" "$RUNNER_TEMP/dry" --dry-run --no-verify --json)
-          python3 - "$SUMMARY" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import glob, json, os, subprocess, sys
-          info = json.loads(sys.argv[1])
-          nbytes = info["bytes"]
-          cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip() or "unknown CPU"
-          print(f"## xaea perf: {cpu}, {os.cpu_count()} cores, {nbytes / 2**30:.2f} GiB payload")
-          print(f"\nThreads: {info['decoders']} decoders, {info['writers']} writers (defaults; decoders = cores-1, min 2)\n")
-          print("| benchmark | mean | ± σ | min | MiB/s (mean) |")
-          print("|---|---:|---:|---:|---:|")
-          for path in sorted(glob.glob("perf/*.json")):
-              for r in json.load(open(path))["results"]:
-                  t = r["summary"]["time_wall_clock"]
-                  mibs = nbytes / 2**20 / t["mean"]
-                  print(f"| {r['name']} | {t['mean']:.2f} s | {t['stddev'] or 0:.2f} | {t['min']:.2f} | {mibs:,.0f} |")
-          PY
+          python3 scripts/perf_ci.py summarize --summary-json="$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -164,74 +150,4 @@ jobs:
 
       # Last, so the summary and artifact are published even when it fails.
       - name: Enforce time limit
-        run: |
-          python3 - <<'PY'
-          import json, math, os, re, subprocess, sys
-
-          # Single source of truth for regression budgets (seconds), keyed on
-          # runner CPU because macos-latest assigns both 3-core Apple M1 and
-          # 5-core Apple M2 Pro VMs (~2.2–2.4x apart on identical code).
-          # Derived from Dec 9–20 RC-fixture CI history; see
-          # doc/PERFORMANCE-NOTES.md, "The CI time limit".
-          BUDGET_S = {
-              "Apple M1": {"dry_run": 45, "full": 100},
-              "Apple M2 Pro": {"dry_run": 24, "full": 50},
-          }
-
-          raw = subprocess.run(
-              ["sysctl", "-n", "machdep.cpu.brand_string"],
-              capture_output=True, text=True,
-          ).stdout.strip()
-          # Hosted runners report e.g. "Apple M1 (Virtual)"; strip the
-          # parenthetical so the table matches hosted and bare-metal alike.
-          cpu = re.sub(r"\s*\(.*\)\s*$", "", raw)
-          cpu_label = cpu or raw or "unknown CPU"
-
-          if cpu in BUDGET_S:
-              dry_limit = float(BUDGET_S[cpu]["dry_run"])
-              full_limit = float(BUDGET_S[cpu]["full"])
-              dry_why = full_why = f"budget for {cpu}"
-          else:
-              dry_limit = float(max(b["dry_run"] for b in BUDGET_S.values()))
-              full_limit = float(max(b["full"] for b in BUDGET_S.values()))
-              dry_why = full_why = f"unrecognised runner CPU {raw!r}, loosest known budget applied"
-              print(
-                  f"::warning title=Unknown runner CPU::{dry_why} — add {cpu!r} to "
-                  "BUDGET_S in .github/workflows/perf.yml so this class is actually gated"
-              )
-
-          override = os.environ.get("MAX_SECONDS_OVERRIDE", "").strip()
-          if override:
-              try:
-                  val = float(override)
-                  if not math.isfinite(val) or val <= 0:
-                      raise ValueError
-              except ValueError:
-                  print(f"::error title=Bad input::max_seconds {override!r} must be a positive number")
-                  sys.exit(1)
-              dry_limit, dry_why = val, "workflow_dispatch override"
-
-          failed = False
-
-          def check(path, bench, limit, why):
-              global failed
-              rs = {r["name"]: r for r in json.load(open(path))["results"]}
-              mean = rs[bench]["summary"]["time_wall_clock"]["mean"]
-              print(f"{bench} mean {mean:.2f}s on {cpu_label} (limit {limit:g}s — {why})")
-              if mean > limit:
-                  print(
-                      f"::error title=Perf regression::{bench} took {mean:.1f}s on average "
-                      f"on {cpu_label}, over the {limit:g}s budget"
-                  )
-                  failed = True
-
-          check("perf/readonly.json", "extract --dry-run", dry_limit, dry_why)
-          if os.path.exists("perf/full.json"):
-              check(
-                  "perf/full.json",
-                  "extract (on disk, compressed: the macOS default)",
-                  full_limit,
-                  full_why,
-              )
-          sys.exit(1 if failed else 0)
-          PY
+        run: python3 scripts/perf_ci.py enforce --max-seconds="$MAX_SECONDS_OVERRIDE"

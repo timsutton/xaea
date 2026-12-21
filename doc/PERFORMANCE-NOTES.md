@@ -1476,10 +1476,11 @@ payload bytes / mean wall) tracks the same numbers on every PR and daily on
 `.github/workflows/perf.yml` gates `extract --dry-run` on every run and
 `extract` (on disk, compressed — the macOS default) whenever the full extract
 benchmark runs (daily on `main`, or via manual `workflow_dispatch`). Budgets
-live in one place: the `BUDGET_S` table in the workflow's **Enforce time
-limit** step. There are no repository variables and no built-in fallback
-chain, so an unset variable can never silently relax the gate; `inputs.max_seconds`
-on `workflow_dispatch` is a manual override only.
+live in one place: the `BUDGET_S` table in `scripts/perf_ci.py` (invoked by
+the workflow's **Enforce time limit** step). There are no repository variables
+and no built-in fallback chain, so an unset variable can never silently relax
+the gate; `inputs.max_seconds` on `workflow_dispatch` is a manual override
+only.
 
 **Why a per-CPU table instead of one number.** `macos-latest` assigns two
 distinct runner classes that are ~2.2–2.4× apart on identical code:
