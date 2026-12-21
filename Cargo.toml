@@ -29,10 +29,10 @@ p384 = { version = "0.14", features = ["ecdsa"] }
 libc = "0.2"
 # Pure-Rust port of 7-Zip's LZMA decoder, the default segment decoder. Only the
 # .xz decoder: no encoder, and SHA-256 xz checks through our own sha2
-# (`native-crypto`) rather than the default AWS-LC C library. Pinned to =0.12.2
+# (`native-crypto`) rather than the default AWS-LC C library. Pinned to =0.12.4
 # while [patch.crates-io] applies our ARM64 decoder fork so lockfile updates
 # cannot silently bypass the patch to a newer 0.12.x release.
-lzma-turbo = { version = "=0.12.2", default-features = false, features = ["std", "asm", "xz", "native-crypto"] }
+lzma-turbo = { version = "=0.12.4", default-features = false, features = ["std", "asm", "xz", "native-crypto"] }
 signature = "3"
 ecdsa = "0.17"
 # Verify-only: std + DER encoding + pkcs1v15 (digests come from our own sha2;
@@ -62,10 +62,12 @@ strip = "symbols"
 panic = "abort"
 
 [patch.crates-io]
-# Public fork of scryer-media/lzma-turbo v0.12.2 carrying the ARM64 word-copy
-# match loop and branchless matched-literal normalization. Remove once upstream
-# ships equivalent ARM64 optimizations.
-lzma-turbo = { git = "https://github.com/timsutton/lzma-turbo", branch = "arm64-lzma-fast-match-litm" }
+# Public fork of scryer-media/lzma-turbo v0.12.4 carrying the ARM64 word-copy
+# match loop and branchless matched-literal normalization (branch
+# `arm64-lzma-fast-match-litm`, pinned to a commit so future fork updates
+# cannot shift or break older checkouts). Remove once upstream ships equivalent
+# ARM64 optimizations.
+lzma-turbo = { git = "https://github.com/timsutton/lzma-turbo", rev = "913d84f1d7c70e1e36f15218325bfe03515b8b95" }
 
 # CI runs clippy with -D warnings, so these are enforced. A deliberately
 # small subset of clippy::pedantic: the lints that catch real problems in
