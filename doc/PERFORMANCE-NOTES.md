@@ -1469,6 +1469,31 @@ via `/usr/bin/time -l`):
 | `mixed` (default) | 6 | 7.281 s (7.283 s, 0.036 s) | **7.248 s (7.246 s, 0.026 s)** | **−32 ms (−0.44%)** (pmed −41 ms) |
 | `--no-compress` | 4 | 5.508 s (5.505 s, 0.044 s) | **5.430 s (5.433 s, 0.039 s)** | **−78 ms (−1.41%)** (pmed −52 ms) |
 
+## P-core L2 cluster writer sizing (2026-12-21)
+
+Instead of inferring APFS writer concurrency solely from total core count,
+`default_writers` now queries `hw.perflevel0.cpusperl2` on macOS (4 on M1–M4,
+5 on M4 Pro, 6 on M3/M4 Max and Ultra), falling back to the core-count
+heuristic on Intel Macs and Linux.
+
+On MacBook Pro M3 Max (16c: 12P + 4E, `hw.perflevel0.cpusperl2 = 6`, macOS
+27.3, APFS), an interleaved ABBA writer-width sweep against `8729e7d` on
+`fixtures/Xcode_27.3_Release_Candidate.aea` (1 warmup + 4 timed rounds per
+mode, fresh `.noindex` APFS output directories, `caffeinate -i`, wall time via
+`/usr/bin/time -l`) showed `-w 5` (`cluster - 1`) beating `-w 6` on compressed
+modes while cutting `sys` CPU by ~1.0 s:
+
+| Mode | `-w 4` | `-w 5` | `-w 6` (old default) | `-w 7` | `-w 5` vs `-w 6` |
+|---|---:|---:|---:|---:|---:|
+| `mixed` (default) | 7.419 s (16.94 s sys) | **7.261 s** (σ 0.015 s, 17.52 s sys) | 7.376 s (med 7.310 s, 18.53 s sys) | 7.445 s (19.89 s sys) | **−115 ms (−1.56%, 4/4 wins)** |
+| `lz4` | 6.623 s (16.97 s sys) | **6.308 s** (σ 0.040 s, 17.53 s sys) | 6.374 s (med 6.375 s, 18.47 s sys) | 6.518 s (19.87 s sys) | **−66 ms (−1.03%, 4/4 wins)** |
+| `--no-compress` | 5.859 s (14.95 s sys) | 5.701 s (med 5.618 s, 15.55 s sys) | 5.705 s (med 5.667 s, 16.60 s sys) | 5.872 s (18.35 s sys) | −4 ms (−0.07%) |
+
+Compressed extraction therefore uses `(cluster - 1).min(6)` on 6+-core clusters
+(leaving one P-core in the cluster for parser/kernel/decoder work) and
+`cluster.clamp(2, 6)` on smaller clusters or uncompressed (`--no-compress`)
+runs.
+
 ## Re-measuring
 
 ```sh

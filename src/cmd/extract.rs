@@ -46,9 +46,9 @@ pub fn run(args: &ExtractArgs) -> Result<()> {
         args.dry_run,
     )
     .with_exit(Exit::Extraction)?;
-    let writers = args
-        .writers
-        .unwrap_or_else(|| default_writers(cores, compress.is_some()));
+    let writers = args.writers.unwrap_or_else(|| {
+        default_writers(cores, compress.is_some(), extract::perf_cluster_cores())
+    });
     let decoders = args
         .jobs
         .unwrap_or_else(|| default_workers(cores, args.dry_run, writers));
@@ -134,10 +134,23 @@ fn default_workers(cores: usize, dry: bool, writers: usize) -> usize {
 
 /// Default concurrent filesystem writer / APFS I/O gate cap.
 ///
-/// With compression pre-encoded outside the I/O gate, APFS metadata syscalls
-/// peak at 4–6 concurrent threads across Apple Silicon (4 on 8–10c, 5 on 14c,
-/// 6 on 16c+); higher concurrency increases kernel lock contention.
-fn default_writers(cores: usize, compress: bool) -> usize {
+/// On Apple Silicon, APFS metadata syscalls peak inside a single P-core L2
+/// cluster (`hw.perflevel0.cpusperl2` — 4 on M1–M4, 5 on M4 Pro, 6 on
+/// M3/M4 Max and Ultra) and regress once writers spill across a second L2
+/// cluster. In compressed mode on 6+-core clusters, reserving one core
+/// (`cluster - 1`, capped at 6) leaves room in the cluster for parser/kernel
+/// work and reduces APFS lock contention; uncompressed extraction uses the
+/// full cluster (capped at 6) since it has no compression CPU competing for
+/// those cores. On platforms without a cluster count (Intel Macs, Linux),
+/// fall back to a core-count heuristic.
+fn default_writers(cores: usize, compress: bool, perf_cluster: Option<usize>) -> usize {
+    if let Some(cluster) = perf_cluster {
+        return if compress && cluster >= 6 {
+            (cluster - 1).min(6)
+        } else {
+            cluster.clamp(2, 6)
+        };
+    }
     if compress {
         (cores / 3 + 1).clamp(4, 6)
     } else {
@@ -151,15 +164,34 @@ mod tests {
 
     #[test]
     fn default_concurrency_scales_with_mode_and_cores() {
-        assert_eq!(default_writers(16, true), 6);
-        assert_eq!(default_writers(14, true), 5);
-        assert_eq!(default_writers(10, true), 4);
-        assert_eq!(default_writers(8, true), 4);
-        assert_eq!(default_writers(16, false), 6);
+        assert_eq!(default_writers(16, true, Some(6)), 5);
+        assert_eq!(default_writers(16, false, Some(6)), 6);
+        assert_eq!(default_writers(14, true, Some(5)), 5);
+        assert_eq!(default_writers(14, false, Some(5)), 5);
+        assert_eq!(default_writers(10, true, Some(4)), 4);
+        assert_eq!(default_writers(10, false, Some(4)), 4);
+        assert_eq!(default_writers(32, true, Some(8)), 6);
+        assert_eq!(default_writers(32, false, Some(8)), 6);
+        assert_eq!(default_writers(16, true, None), 6);
+        assert_eq!(default_writers(14, true, None), 5);
+        assert_eq!(default_writers(10, true, None), 4);
+        assert_eq!(default_writers(8, true, None), 4);
+        assert_eq!(default_writers(16, false, None), 6);
         assert_eq!(default_workers(16, false, 6), 18);
+        assert_eq!(default_workers(16, false, 5), 18);
         assert_eq!(default_workers(14, false, 5), 16);
         assert_eq!(default_workers(14, true, 6), 14);
         assert_eq!(default_workers(1, true, 6), 2);
         assert_eq!(default_workers(2, false, 6), 8);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_silicon_reports_perf_cluster_cores() {
+        let cluster = extract::perf_cluster_cores().expect("hw.perflevel0.cpusperl2");
+        assert!(
+            (2..=16).contains(&cluster),
+            "unexpected cluster size {cluster}"
+        );
     }
 }
