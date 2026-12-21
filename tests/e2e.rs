@@ -94,7 +94,7 @@ fn synthetic_extract_fidelity() {
 #[test]
 fn dedup_preserves_verified_tree_and_dry_run() {
     for flag in ["--no-compress", "--compress-algo=lzfse"] {
-        let (dir, _, stats) = extract_fidelity("dedup", &["--dedup", flag]);
+        let (dir, _, stats) = extract_fidelity("dedup", &["--dedup-from", "archive", flag]);
         assert_eq!(stats["verified"], true);
         assert_eq!(stats["checksums"], true);
         // The signed synthetic archive has no duplicate files.
@@ -107,7 +107,7 @@ fn dedup_preserves_verified_tree_and_dry_run() {
         .arg("extract")
         .arg(fixture("archive.aea"))
         .arg(&out)
-        .args(["--dedup", "--dry-run"])
+        .args(["--dedup-from", "archive", "--dry-run"])
         .output()
         .unwrap();
     assert!(run.status.success());
@@ -121,7 +121,7 @@ fn dedup_help_is_macos_only() {
         let run = xaea().args(["extract", flag]).output().unwrap();
         assert!(run.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&run.stdout).contains("--dedup"),
+            String::from_utf8_lossy(&run.stdout).contains("--dedup-from"),
             cfg!(target_os = "macos"),
             "{flag}"
         );
@@ -132,11 +132,180 @@ fn dedup_help_is_macos_only() {
 #[test]
 fn dedup_requires_macos() {
     let run = xaea()
-        .args(["extract", "--dedup", "unused.aea"])
+        .args(["extract", "--dedup-from", "archive", "unused.aea"])
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&run.stderr).contains("--dedup"));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("--dedup-from"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn base_clones_unchanged_handles_rename_and_tampered_base() {
+    // 1. Extract once to create a base tree (compressed with LZFSE, which is
+    // supported on every macOS version with APFS).
+    let (base_dir, base_out, base_stats) = extract_fidelity("base-src", &["--compress-algo=lzfse"]);
+    assert_eq!(base_stats["verified"], true);
+
+    // 2. Re-extract against the base tree: both files >= 128 KiB
+    // (`T/readonly-big.txt` compressed 0o444 and `T/big.bin` plain) clone.
+    let base_arg = base_out.to_str().unwrap();
+    let (dir1, _, stats1) = extract_fidelity(
+        "base-same",
+        &["--dedup-from", base_arg, "--compress-algo=lzfse"],
+    );
+    assert_eq!(stats1["verified"], true);
+    assert_eq!(stats1["cloned"], 2);
+    fs::remove_dir_all(dir1).unwrap();
+
+    // 2b. `--dedup-from` with `--no-compress` must clone only the uncompressed file
+    // (`T/big.bin`) and rewrite the compressed one (`T/readonly-big.txt`) plain,
+    // and combining directory and archive sources works cleanly.
+    let (dir_nc, _, stats_nc) = extract_fidelity(
+        "base-nocompress",
+        &[
+            "--dedup-from",
+            base_arg,
+            "--no-compress",
+            "--dedup-from",
+            "archive",
+        ],
+    );
+    assert_eq!(stats_nc["verified"], true);
+    assert_eq!(stats_nc["compressed"], false);
+    assert_eq!(stats_nc["cloned"], 1);
+    fs::remove_dir_all(dir_nc).unwrap();
+
+    // 3. Rename top-level dir (`T` -> `T-old`), point `--dedup-from` at `T-old`, and
+    // corrupt one byte of `T-old/big.bin`: `readonly-big.txt` still clones
+    // across the top-level rename while `big.bin` falls back to normal write.
+    let renamed = base_out.join("T-old");
+    fs::rename(base_out.join("T"), &renamed).unwrap();
+    let big = renamed.join("big.bin");
+    let mut big_bytes = fs::read(&big).unwrap();
+    let last = big_bytes.len() - 1;
+    big_bytes[last] ^= 0xff;
+    fs::write(&big, &big_bytes).unwrap();
+
+    let (dir2, _, stats2) = extract_fidelity(
+        "base-renamed-tampered",
+        &[
+            "--dedup-from",
+            renamed.to_str().unwrap(),
+            "--compress-algo=lzfse",
+        ],
+    );
+    assert_eq!(stats2["verified"], true);
+    assert_eq!(stats2["cloned"], 1);
+    fs::remove_dir_all(dir2).unwrap();
+
+    // 4. `--dedup-from` with `--dry-run` validates the base dir without creating out.
+    let dry_dir = tmpdir("base-dry");
+    let dry_out = dry_dir.join("out");
+    let run = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(&dry_out)
+        .args(["--dedup-from", renamed.to_str().unwrap(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    assert!(!dry_out.exists());
+
+    // 5. Missing `--dedup-from` directory fails with exit code 6 (extraction error).
+    let missing = dry_dir.join("does-not-exist");
+    let bad = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(dry_dir.join("out2"))
+        .args(["--dedup-from", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(6));
+
+    // 6. Repeatable `--dedup-from`: first base has `big.bin` tampered, second base
+    // has `readonly-big.txt` removed — together both files >= 128 KiB clone.
+    let (base2_dir, base2_out, _) = extract_fidelity("base-src-2", &["--compress-algo=lzfse"]);
+    let b2_tree = base2_out.join("T-v2");
+    fs::rename(base2_out.join("T"), &b2_tree).unwrap();
+    fs::remove_file(b2_tree.join("readonly-big.txt")).unwrap();
+
+    let (dir_multi, _, stats_multi) = extract_fidelity(
+        "base-multi",
+        &[
+            "--dedup-from",
+            renamed.to_str().unwrap(),
+            "--dedup-from",
+            b2_tree.to_str().unwrap(),
+            "--compress-algo=lzfse",
+        ],
+    );
+    assert_eq!(stats_multi["verified"], true);
+    assert_eq!(stats_multi["cloned"], 2);
+    fs::remove_dir_all(dir_multi).unwrap();
+
+    // 7. Extracting directly into a `--dedup-from` parent dir containing multiple
+    // sibling bundles (`T-old`, `T-v2`, a symlink alias, and an unrelated dir)
+    // clones across both sibling bundles without colliding with the new `T/`.
+    let apps_dir = tmpdir("base-apps");
+    fs::rename(&renamed, apps_dir.join("T-old")).unwrap();
+    fs::rename(&b2_tree, apps_dir.join("T-v2")).unwrap();
+    std::os::unix::fs::symlink(apps_dir.join("T-v2"), apps_dir.join("T-v2-alias")).unwrap();
+    fs::create_dir_all(apps_dir.join("Other")).unwrap();
+    let run_apps = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(&apps_dir)
+        .args([
+            "--dedup-from",
+            apps_dir.to_str().unwrap(),
+            "--compress-algo=lzfse",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_apps.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_apps.stderr)
+    );
+    let stats_apps: Value = serde_json::from_slice(&run_apps.stdout).unwrap();
+    assert_eq!(stats_apps["verified"], true);
+    assert_eq!(stats_apps["cloned"], 2);
+    assert!(apps_dir.join("T/big.bin").is_file());
+    assert!(apps_dir.join("T/readonly-big.txt").is_file());
+
+    // 8. `--dry-run` validates every repeated `--dedup-from` directory.
+    let bad_dry = xaea()
+        .arg("extract")
+        .arg(fixture("archive.aea"))
+        .arg(dry_dir.join("out3"))
+        .args([
+            "--dedup-from",
+            apps_dir.to_str().unwrap(),
+            "--dedup-from",
+            missing.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_dry.status.code(), Some(6));
+
+    fs::remove_dir_all(apps_dir).unwrap();
+    fs::remove_dir_all(base2_dir).unwrap();
+    fs::remove_dir_all(dry_dir).unwrap();
+    fs::remove_dir_all(base_dir).unwrap();
+}
+
+#[test]
+fn rejects_obsolete_dedup_flags() {
+    for flag in ["--dedup", "--base"] {
+        let run = xaea()
+            .args(["extract", flag, "unused.aea"])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2), "{flag}");
+    }
 }
 
 #[test]

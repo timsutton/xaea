@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Changed
+
+* **Breaking (macOS):** Replace `extract --dedup` with `--dedup-from archive`. Repeat `--dedup-from` to reuse files from existing bundles or parent directories, or use `installed-xcodes` for Spotlight discovery on the output volume and `all` for both Spotlight and archive deduplication.
+
 ## 0.3.1 - 2026-12-12
 
 ### Added

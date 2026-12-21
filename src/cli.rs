@@ -104,12 +104,25 @@ pub struct ExtractArgs {
     /// default) or `libcompression` (Apple's OS-provided library; macOS only)
     #[arg(long, value_enum, default_value_t = XzDecoder::LzmaTurbo)]
     pub decoder: XzDecoder,
-    /// Save disk space by cloning duplicate files on APFS (macOS only).
-    /// Files remain independently editable. May slow extraction. Falls
-    /// back to ordinary writes when cloning is unavailable.
-    #[cfg_attr(target_os = "macos", arg(long))]
+    #[cfg_attr(
+        target_os = "macos",
+        arg(
+            long,
+            value_name = "SOURCE",
+            help = "\
+Save space with independent APFS clones (macOS only). Repeat to combine sources.
+
+Possible values:
+- archive:          Reuse identical files within this extraction (may slow extraction)
+- installed-xcodes: Find Xcodes on the output volume using Spotlight
+- all:              Combine archive and installed-xcodes
+- <DIR>:            Use an Xcode bundle or search a directory like /Applications for Xcode*.app bundles, newest first
+
+Existing trees are tried in argument order before archive matches."
+        )
+    )]
     #[cfg_attr(not(target_os = "macos"), arg(skip))]
-    pub dedup: bool,
+    pub dedup_from: Vec<PathBuf>,
     /// Store files using APFS compression (default on macOS)
     #[arg(long, overrides_with = "no_compress")]
     pub compress: bool,

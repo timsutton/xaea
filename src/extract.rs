@@ -39,6 +39,8 @@
 //! one-line progress report, like `dd` and friends; on Linux, which has no
 //! SIGINFO, the same report is available via `SIGUSR1`.
 
+#[cfg(target_os = "macos")]
+mod base;
 pub(crate) mod decode;
 #[cfg(target_os = "macos")]
 mod dedup;
@@ -46,6 +48,8 @@ mod links;
 pub(crate) mod paths;
 mod pool;
 mod sink;
+#[cfg(target_os = "macos")]
+pub(crate) mod sources;
 mod status;
 mod writer;
 
@@ -155,6 +159,9 @@ pub struct Opts {
     pub prealloc: bool,
     #[cfg(target_os = "macos")]
     pub dedup: bool,
+    /// Existing extracted trees to clone unchanged files from on APFS.
+    #[cfg(target_os = "macos")]
+    pub base: Vec<PathBuf>,
     /// Enforce MACs and signature/chain policy (default on; `--no-verify`
     /// clears).
     pub verify: bool,
@@ -385,6 +392,12 @@ fn extract_body(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let base_tree = if !opts.dry {
+        base::BaseTree::new(&opts.base, &opts.out, compress_algo)?.map(Arc::new)
+    } else {
+        None
+    };
     let mut workers = Vec::with_capacity(nworkers);
     for _ in 0..nworkers {
         let (pool, fh, segs, ckeys, dtx, root, io_gate) = (
@@ -399,12 +412,18 @@ fn extract_body(
         let cache = cache.clone();
         #[cfg(target_os = "macos")]
         let dedup = dedup.clone();
+        #[cfg(target_os = "macos")]
+        let base_tree = base_tree.clone();
         workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
             let mut writer = Writer::new(root, umask, cache.map(decmpfs::Encoder::with_cache));
             #[cfg(target_os = "macos")]
             if let Some(index) = dedup {
                 writer.dedup = Some(dedup::Worker::new(index));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(bt) = base_tree {
+                writer.base = Some(base::Worker::new(bt));
             }
             let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
@@ -557,7 +576,8 @@ fn extract_body(
 
     let st = Stats {
         #[cfg(target_os = "macos")]
-        cloned: dedup.map_or(0, |index| index.cloned.load(Relaxed)),
+        cloned: dedup.map_or(0, |index| index.cloned.load(Relaxed))
+            + base_tree.map_or(0, |bt| bt.cloned.load(Relaxed)),
         ..sink.into_stats()
     };
     if std::env::var_os("XAEA_STATS").is_some() {
