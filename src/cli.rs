@@ -114,7 +114,7 @@ Save space with independent APFS clones (macOS only). Repeat to combine sources.
 
 Possible values:
 - archive:          Reuse identical files within this extraction (may slow extraction)
-- installed-xcodes: Find Xcodes on the output volume
+- installed-xcodes: Find Xcodes on the output volume using Spotlight
 - all:              Combine archive and installed-xcodes
 - <DIR>:            Use a bundle or directory on the output volume without Spotlight. Search only immediate Xcode*.app children of parent directories such as /Applications, newest first.
 
