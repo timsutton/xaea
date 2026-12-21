@@ -108,23 +108,33 @@ pub fn default_readahead(ram: Option<u64>, seg_bytes: usize, decoders: usize) ->
     fit.min(MAX_READAHEAD).max(floor)
 }
 
+/// Read a fixed-width scalar sysctl value into a byte array, returning `None`
+/// on error or if the kernel wrote a different number of bytes than `N`.
+#[cfg(target_os = "macos")]
+fn sysctl_bytes<const N: usize>(name: &std::ffi::CStr) -> Option<[u8; N]> {
+    let mut buf = [0u8; N];
+    let mut len = N;
+    // SAFETY: `name` is NUL-terminated; `buf` is writable for `len == N` bytes
+    // (the kernel rejects larger values with ENOMEM), and `newp` is null/0.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == N).then_some(buf)
+}
+
 /// Physical memory in bytes, if the platform tells us.
 pub fn physical_ram() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let mut v: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        // SAFETY: `v`/`len` describe a valid u64 out-buffer for hw.memsize.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut v).cast(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (rc == 0 && v > 0).then_some(v)
+        sysctl_bytes(c"hw.memsize")
+            .map(u64::from_ne_bytes)
+            .filter(|&v| v > 0)
     }
     #[cfg(target_os = "linux")]
     {
@@ -151,19 +161,10 @@ pub fn physical_ram() -> Option<u64> {
 pub fn perf_cluster_cores() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
-        let mut v: i32 = 0;
-        let mut len = std::mem::size_of::<i32>();
-        // SAFETY: `v`/`len` describe a valid i32 out-buffer for sysctlbyname.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"hw.perflevel0.cpusperl2".as_ptr(),
-                (&raw mut v).cast(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (rc == 0 && v > 0).then_some(v as usize)
+        sysctl_bytes(c"hw.perflevel0.cpusperl2")
+            .map(libc::c_int::from_ne_bytes)
+            .filter(|&v| v > 0)
+            .and_then(|v| usize::try_from(v).ok())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -628,5 +629,16 @@ mod tests {
         // Absurdly many decoders must not panic the clamp.
         assert_eq!(default_readahead(Some(128 * GIB), seg, 400), 404);
         assert_eq!(default_readahead(Some(8 * GIB), 0, 2), 160);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysctl_bytes_enforces_exact_width() {
+        let ram = sysctl_bytes::<8>(c"hw.memsize").map(u64::from_ne_bytes);
+        assert!(ram.is_some_and(|v| v > 0));
+        // Too small (ENOMEM) and too large (short read) both return None.
+        assert_eq!(sysctl_bytes::<4>(c"hw.memsize"), None);
+        assert_eq!(sysctl_bytes::<16>(c"hw.memsize"), None);
+        assert_eq!(sysctl_bytes::<4>(c"xaea.nonexistent.sysctl"), None);
     }
 }
