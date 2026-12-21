@@ -1446,6 +1446,29 @@ justify ~1,150 lines of additional `SharedPool` priority, stripe state-machine,
 and out-of-order reassembly complexity. Even under opt-in `lzfse`, the gain is
 only ~1%.
 
+## Spread-claim parallel symlink pass (2026-12-21)
+
+In the final symlink pass (`src/extract/links.rs`), sequential `fetch_add(1)`
+claims put all worker threads into neighboring archive records, which cluster
+in the same framework/SDK directories and contend on APFS directory vnode
+locks. Mapping claim `k` onto `(k % workers) * stride + k / workers`
+(`stride = count.div_ceil(workers)`) starts workers across distant subtrees
+while preserving dynamic load balancing when a worker hits a missing-parent or
+unlink fallback. Reusing per-worker NUL-terminated `c_path` and `c_target`
+buffers with direct `libc::symlink` / `libc::unlink` also removes per-link
+`PathBuf`/`CString` heap allocations on the fast path.
+
+Measured on MacBook Pro M3 Max (16c: 12P + 4E, macOS 27.3, APFS) against
+`fixtures/Xcode_27.3_Release_Candidate.aea` (11,257 links, 167,552 total
+entries) vs `8729e7d` using interleaved ABBA rounds (1 warmup + 4–6 timed
+rounds, fresh `.noindex` APFS output directories, `caffeinate -i`, wall time
+via `/usr/bin/time -l`):
+
+| Mode | Rounds | Baseline mean (med, σ) | Patched mean (med, σ) | Δ mean (pmed) |
+|---|---:|---:|---:|---:|
+| `mixed` (default) | 6 | 7.281 s (7.283 s, 0.036 s) | **7.248 s (7.246 s, 0.026 s)** | **−32 ms (−0.44%)** (pmed −41 ms) |
+| `--no-compress` | 4 | 5.508 s (5.505 s, 0.044 s) | **5.430 s (5.433 s, 0.039 s)** | **−78 ms (−1.41%)** (pmed −52 ms) |
+
 ## Re-measuring
 
 ```sh

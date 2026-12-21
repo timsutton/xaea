@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Changed
+
+* Parallel symlink creation during `xaea extract` now spreads worker claims across distant archive subtrees and reuses path buffers to avoid per-link heap allocations and APFS directory lock contention.
+
 ## 0.3.1 - 2026-12-12
 
 ### Added
