@@ -1446,6 +1446,65 @@ justify ~1,150 lines of additional `SharedPool` priority, stripe state-machine,
 and out-of-order reassembly complexity. Even under opt-in `lzfse`, the gain is
 only ~1%.
 
+## Extract scheduling, P-core cluster sizing, and descriptor-relative containment (2026-12-21)
+
+Measured on MacBook Pro M3 Max (16c: 12P + 4E, `hw.perflevel0.cpusperl2 = 6`,
+macOS 27.3, APFS) against `fixtures/Xcode_27.3_Release_Candidate.aea` (9.72 GiB
+payload, 624 segments, 167,552 entries) vs baseline `8729e7d` using interleaved
+ABBA rounds (1 warmup + 4–6 timed rounds per cell, fresh `.noindex` APFS output
+directories, `caffeinate -i`, wall time via `/usr/bin/time -l`).
+
+### Individual measurements
+
+- **Spread-claim parallel symlink pass + zero-alloc `symlink`/`unlink`** (`links.rs`):
+  - `mixed` (6 rds): `7.281 → 7.248 s` (**−32 ms / −0.44%**, pmed −41 ms)
+  - `--no-compress` (4 rds): `5.508 → 5.430 s` (**−78 ms / −1.41%**, pmed −52 ms)
+- **Largest-compressed-first tail segment scheduling** (`pool.rs`, `decode.rs`):
+  - Wider tail windows (`2 × nworkers` = 36, `readahead` = 48) doubled
+    `drain barrier` (`0.11 → 0.24 s`) because delayed earlier segments held back
+    the parser and regressed `mixed` (+73–120 ms) and `--no-compress` (+41–141 ms).
+  - Restricting non-dry runs to one worker wave (`tail_window = nworkers`, keeping
+    `readahead` on `--dry-run`) avoided the drain penalty:
+    - `--dry-run` (6 rds): `3.657 → 3.594 s` (**−62 ms / −1.71%**, pmed −68 ms)
+    - `--no-compress` (4 rds): `5.525 → 5.451 s` (**−74 ms / −1.35%**, pmed −92 ms)
+    - `lz4` (4 rds): `6.337 → 6.327 s` (**−11 ms / −0.17%**, pmed −15 ms)
+    - `mixed` (5 rds): `7.220 → 7.233 s` (+13 ms, pmed −1 ms)
+- **P-core L2 cluster writer sizing** (`hw.perflevel0.cpusperl2`, M3 Max cluster = 6):
+  - Writer sweep on `8729e7d` (4 rds each): `-w 5` beat `-w 6` on `mixed`
+    (`7.376 → 7.261 s`, **−115 ms / −1.56%**, 4/4 wins) and `lz4`
+    (`6.374 → 6.308 s`, **−66 ms / −1.03%**, 4/4 wins), while `-w 4` and `-w 7`
+    regressed in every mode. Combined with descriptor-relative containment,
+    uncompressed `--no-compress` preferred the full 6-core cluster (`5.512 s` vs
+    `5.666 s` at `-w 5`) because there is no compression CPU competing for the
+    cluster, so `default_writers` uses `(cluster - 1).min(6)` when compressed on
+    6+-core clusters and `cluster.clamp(2, 6)` otherwise.
+- **Descriptor-relative `RootDir` with kernel-enforced containment** (`root.rs`):
+  - Initial uncached `RootDir` (`O_RESOLVE_BENEATH | O_NOFOLLOW_ANY` on macOS,
+    `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux) regressed
+    `+145 ms` on `mixed` (`sys +1.69 s`) and `+154 ms` on `--no-compress`,
+    because uncached `openat(parent) + close` on every `mkdir`/`symlink` and
+    root-down `mkdir_all` walks added `+1.04 s` in `mkdir` and `+0.67 s` in
+    `mkdir-p` (`XAEA_STATS=1`), even though `open` itself was slightly faster.
+  - Adding a bounded per-worker `DirCache` (`DIR_CACHE_CAP = 8`, cleared on
+    `Job::Decode`, with `EMFILE`/`ENFILE` fallback), deepest-existing-ancestor
+    `mkdir_all`, hit-only `longest_prefix` in `open_file`, and spread-chunk
+    (`LINK_CHUNK = 32`) symlink claiming brought `open` below baseline
+    (`9.40 → 9.07 s` summed) and cut the remaining `mkdir`/`mkdir-p` overhead to
+    `+0.58 s` summed across threads.
+
+### Combined results (all four changes vs `8729e7d`, M3 Max)
+
+| Mode | Rounds | Baseline mean (med) | Combined mean (med) | Δ mean (pmed) | `sys` Δ |
+|---|---:|---:|---:|---:|---:|
+| `mixed` (default, 5w) | 6 | 7.255 s (7.243 s) | 7.264 s (7.270 s) | +9 ms (+6 ms) | −0.28 s |
+| `lz4` (5w) | 5 | 6.355 s (6.365 s) | **6.294 s (6.285 s)** | **−61 ms (−79 ms)** | −0.36 s |
+| `--no-compress` (6w) | 4 | 5.490 s (5.490 s) | 5.512 s (5.497 s) | +22 ms (+6 ms) | +0.52 s |
+| `--dry-run` | 5 | 3.665 s (3.634 s) | **3.614 s (3.617 s)** | **−51 ms (−55 ms)** | +0.10 s |
+
+A full recursive tree comparison between `8729e7d` and the combined build on
+`Xcode_27.3_Release_Candidate.aea` confirmed all 167,552 entries matched
+identically in path, file kind, mode, size, and symlink target.
+
 ## Re-measuring
 
 ```sh

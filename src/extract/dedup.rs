@@ -2,6 +2,7 @@
 //! only suggests sources. A previously written path is mutable, so compare
 //! the *clone* with the archive before publishing it.
 
+use super::root::RootDir;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -10,7 +11,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -118,7 +119,13 @@ impl Worker {
         shard.path_bytes += path.as_os_str().len();
     }
 
-    pub(super) fn try_clone(&mut self, i: usize, root: &Path, path: &Path, bytes: &[u8]) -> bool {
+    pub(super) fn try_clone(
+        &mut self,
+        i: usize,
+        root: &RootDir,
+        path: &Path,
+        bytes: &[u8],
+    ) -> bool {
         let Some(key) = self.keys[i] else {
             return false;
         };
@@ -145,17 +152,14 @@ impl Worker {
     fn clone_checked(
         &mut self,
         source: &Source,
-        root: &Path,
+        root: &RootDir,
         path: &Path,
         bytes: &[u8],
         mode: u32,
     ) -> io::Result<()> {
-        // Pin the original inode, refusing symlinks and avoiding blocking
-        // if the source was replaced by a FIFO.
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join(&source.path))?;
+        // Pin the original inode beneath root, refusing symlinks and avoiding
+        // blocking if the source was replaced by a FIFO.
+        let file = root.open_read_nofollow(&source.path)?;
         let meta = file.metadata()?;
         if !meta.is_file()
             || meta.dev() != source.dev
@@ -201,7 +205,9 @@ impl Worker {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
-        staged.persist_noclobber(root.join(path))?;
+        root.persist_noclobber(staged.path(), path)?;
+        // Ownership of the staged file moved to `path`; disarm TempPath cleanup.
+        let _ = staged.into_temp_path().keep();
         Ok(())
     }
 }
@@ -215,6 +221,7 @@ mod tests {
     fn matching_metadata_alone_cannot_authorize_a_clone() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let root_dir = RootDir::open(root).unwrap();
         let index = Arc::new(Index::new(root).unwrap());
         let mut worker = Worker::new(index.clone());
         let src = Path::new("source");
@@ -230,7 +237,7 @@ mod tests {
         worker.begin_batch(1);
         worker.prepare(0, &data, mode);
         worker.remember(0, src, &file);
-        assert!(!worker.try_clone(0, root, dst, &data));
+        assert!(!worker.try_clone(0, &root_dir, dst, &data));
         assert!(!root.join(dst).exists());
         assert_eq!(fs::read_dir(index.staging.path()).unwrap().count(), 0);
     }

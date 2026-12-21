@@ -45,6 +45,7 @@ mod dedup;
 mod links;
 pub(crate) mod paths;
 mod pool;
+mod root;
 mod sink;
 mod status;
 mod writer;
@@ -59,11 +60,11 @@ use anyhow::{Context, Result, ensure};
 use decode::{SegInfo, decode_segment};
 use links::{LINK_PAR_MIN, link_pass, links_are_independent};
 use pool::{IoGate, Job, PoolConfig, SharedPool};
+use root::RootDir;
 use sink::DispatchSink;
 use status::Progress;
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -138,6 +139,34 @@ pub fn physical_ram() -> Option<u64> {
         (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Performance cores sharing one L2 cache (`hw.perflevel0.cpusperl2` on
+/// Apple Silicon), if the platform reports it.
+///
+/// APFS metadata throughput scales cleanly inside one P-core L2 cluster and
+/// drops once concurrent writers span two L2 clusters.
+pub fn perf_cluster_cores() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut v: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: `v`/`len` describe a valid i32 out-buffer for sysctlbyname.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.cpusperl2".as_ptr(),
+                (&raw mut v).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && v > 0).then_some(v as usize)
+    }
+    #[cfg(not(target_os = "macos"))]
     {
         None
     }
@@ -292,10 +321,13 @@ fn extract_body(
     opts: &Opts,
     ckeys: Option<&Arc<[Key]>>,
 ) -> Result<Stats> {
-    if !opts.dry {
+    let root_dir = if opts.dry {
+        None
+    } else {
         std::fs::create_dir_all(&opts.out)
             .with_context(|| format!("mkdir {}", opts.out.display()))?;
-    }
+        Some(Arc::new(RootDir::open(&opts.out)?))
+    };
     let compress_algo = if opts.dry { None } else { opts.compress };
     let compress = compress_algo.is_some();
     let spc = env.root.segments_per_cluster;
@@ -345,11 +377,18 @@ fn extract_body(
     const MAX_QUEUED_BYTES: usize = 256 << 20;
     let low_water = 4.min(readahead);
 
+    let seg_weights: Vec<u32> = segs.iter().map(SegInfo::decode_weight).collect();
+    let tail_window = if opts.dry {
+        readahead
+    } else {
+        readahead.min(nworkers)
+    };
     let window = (readahead as u64).saturating_mul(u64::from(env.root.segment_size));
     let pool = Arc::new(SharedPool::new(
         PoolConfig {
             nseg,
             readahead,
+            tail_window,
             low_water,
             max_writers,
             overflow_writers,
@@ -364,6 +403,7 @@ fn extract_body(
             batch_bytes: BATCH_BYTES,
         },
         io_gate.clone(),
+        &seg_weights,
     ));
 
     // Unbounded decoded-segment result channel (strictly bounded in flight by
@@ -387,13 +427,13 @@ fn extract_body(
     };
     let mut workers = Vec::with_capacity(nworkers);
     for _ in 0..nworkers {
-        let (pool, fh, segs, ckeys, dtx, root, io_gate) = (
+        let (pool, fh, segs, ckeys, dtx, root_dir, io_gate) = (
             pool.clone(),
             fh.clone(),
             segs.clone(),
             ckeys.cloned(),
             dtx.clone(),
-            opts.out.clone(),
+            root_dir.clone(),
             io_gate.clone(),
         );
         let cache = cache.clone();
@@ -401,16 +441,23 @@ fn extract_body(
         let dedup = dedup.clone();
         workers.push(thread::spawn(move || -> Result<u64> {
             let mut scratch = Vec::new();
-            let mut writer = Writer::new(root, umask, cache.map(decmpfs::Encoder::with_cache));
-            #[cfg(target_os = "macos")]
-            if let Some(index) = dedup {
-                writer.dedup = Some(dedup::Worker::new(index));
-            }
+            let mut writer = root_dir.map(|root| {
+                #[allow(unused_mut, reason = "dedup is macOS-only")]
+                let mut w = Writer::new(root, umask, cache.map(decmpfs::Encoder::with_cache));
+                #[cfg(target_os = "macos")]
+                if let Some(index) = dedup {
+                    w.dedup = Some(dedup::Worker::new(index));
+                }
+                w
+            });
             let mut batch_buf = Vec::with_capacity(BATCH_MAX);
             loop {
                 match pool.take_job(batch_buf) {
                     Job::Done => break,
                     Job::Decode(i) => {
+                        if let Some(w) = writer.as_mut() {
+                            w.clear_dir_cache();
+                        }
                         let sg = &segs[i];
                         let r = decode_segment(&fh, sg, i, decoder, ckeys.as_deref(), &mut scratch)
                             .map(|b| (i, b))
@@ -424,7 +471,10 @@ fn extract_body(
                         batch_buf = Vec::new();
                     }
                     Job::Stream(stask) => {
-                        let res = writer.run_stream(stask, io_gate.as_deref(), &pool);
+                        let res = writer
+                            .as_mut()
+                            .expect("writer present in non-dry run")
+                            .run_stream(stask, io_gate.as_deref(), &pool);
                         pool.finish_write();
                         if let Err(e) = res {
                             pool.abort();
@@ -433,7 +483,10 @@ fn extract_body(
                         batch_buf = Vec::new();
                     }
                     Job::Batch(b) => {
-                        let res = writer.run_batch(&b, io_gate.as_deref(), &pool);
+                        let res = writer
+                            .as_mut()
+                            .expect("writer present in non-dry run")
+                            .run_batch(&b, io_gate.as_deref(), &pool);
                         pool.finish_write();
                         if let Err(e) = res {
                             pool.abort();
@@ -443,7 +496,7 @@ fn extract_body(
                     }
                 }
             }
-            Ok(writer.refused)
+            Ok(writer.map_or(0, |w| w.refused))
         }));
     }
     drop(dtx);
@@ -453,7 +506,14 @@ fn extract_body(
         let p = prog.clone();
         prof::timeline(prog.started, move || p.seg_done.load(Relaxed))
     };
-    let mut sink = DispatchSink::new(opts, compress_algo, dir_default, pool.clone(), prog.clone());
+    let mut sink = DispatchSink::new(
+        opts,
+        root_dir.clone(),
+        compress_algo,
+        dir_default,
+        pool.clone(),
+        prog.clone(),
+    );
     let mut stream = Stream::new(&mut sink);
 
     // Reorder decoded segments into strict payload order and parse.
@@ -539,16 +599,18 @@ fn extract_body(
     // Final pass: symlinks (after every stream-phase write is closed and joined),
     // then deferred non-default directory modes.
     let mut tail_res: Result<()> = Ok(());
-    if !opts.dry && first_err.is_none() && parse_res.is_ok() {
+    if let Some(ref root) = root_dir
+        && first_err.is_none()
+        && parse_res.is_ok()
+    {
         tail_res = prof::time(C::WLink, || {
-            link_pass(&opts.out, &links, opts.writers.max(1), independent)
+            link_pass(root, &links, opts.writers.max(1), independent)
         })
         .and_then(|()| {
             prof::time(C::WDirmode, || {
+                let mut buf = Vec::with_capacity(256);
                 for (path, mode) in dir_modes {
-                    let full = opts.out.join(path);
-                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode))
-                        .with_context(|| format!("chmod {}", full.display()))?;
+                    root.set_dir_mode(&path, mode, &mut buf)?;
                 }
                 Ok(())
             })

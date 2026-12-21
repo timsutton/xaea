@@ -144,6 +144,10 @@ impl State {
 pub(super) struct PoolConfig {
     pub(super) nseg: usize,
     pub(super) readahead: usize,
+    /// Number of trailing segments to claim largest-compressed-size-first once
+    /// reached. Clamped to `readahead.min(nseg)` so out-of-order claims can
+    /// never exhaust the readahead window and stall the parser indefinitely.
+    pub(super) tail_window: usize,
     pub(super) low_water: usize,
     pub(super) max_writers: usize,
     pub(super) overflow_writers: usize,
@@ -156,6 +160,11 @@ pub(super) struct PoolConfig {
 
 pub(super) struct SharedPool {
     cfg: PoolConfig,
+    /// First claim index served out of `tail_order` (`cfg.nseg` when unused).
+    tail_start: usize,
+    /// Trailing segment indices ordered descending by decode weight (ties keep
+    /// ascending segment index order).
+    tail_order: Vec<usize>,
     io_gate: Option<Arc<IoGate>>,
     aborted: AtomicBool,
     state: Mutex<State>,
@@ -163,8 +172,21 @@ pub(super) struct SharedPool {
     cv_parser: Condvar,
 }
 
+fn build_tail_order(seg_weights: &[u32], nseg: usize, max_tail: usize) -> (usize, Vec<usize>) {
+    let tail_len = max_tail.min(nseg).min(seg_weights.len());
+    if tail_len <= 1 {
+        return (nseg, Vec::new());
+    }
+    let tail_start = nseg - tail_len;
+    let mut order: Vec<usize> = (tail_start..nseg).collect();
+    order.sort_unstable_by(|&a, &b| seg_weights[b].cmp(&seg_weights[a]).then_with(|| a.cmp(&b)));
+    (tail_start, order)
+}
+
 impl SharedPool {
-    pub(super) fn new(cfg: PoolConfig, io_gate: Option<Arc<IoGate>>) -> Self {
+    pub(super) fn new(cfg: PoolConfig, io_gate: Option<Arc<IoGate>>, seg_weights: &[u32]) -> Self {
+        let (tail_start, tail_order) =
+            build_tail_order(seg_weights, cfg.nseg, cfg.tail_window.min(cfg.readahead));
         let deferred = Deferred::new(if io_gate.is_some() {
             cfg.defer_budget
         } else {
@@ -172,6 +194,8 @@ impl SharedPool {
         });
         SharedPool {
             cfg,
+            tail_start,
+            tail_order,
             io_gate,
             aborted: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -189,6 +213,19 @@ impl SharedPool {
             }),
             cv_worker: Condvar::new(),
             cv_parser: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn claim_segment(&self, st: &mut State) -> usize {
+        let claim = st.next_seg;
+        st.next_seg += 1;
+        st.seg_in_flight += 1;
+        st.active_decoders += 1;
+        if claim >= self.tail_start {
+            self.tail_order[claim - self.tail_start]
+        } else {
+            claim
         }
     }
 
@@ -378,11 +415,7 @@ impl SharedPool {
             let work_full = st.queued_items >= self.cfg.max_queued_items / 2
                 || st.queued_bytes >= self.cfg.max_queued_bytes / 2;
             if can_decode && st.seg_in_flight < self.cfg.low_water && !work_full {
-                let i = st.next_seg;
-                st.next_seg += 1;
-                st.seg_in_flight += 1;
-                st.active_decoders += 1;
-                return Job::Decode(i);
+                return Job::Decode(self.claim_segment(&mut st));
             }
             // 3. Normal writer work up to soft `max_writers`, unless `io_gate`
             //    already has waiting pre-encoded batches AND segments still
@@ -418,11 +451,7 @@ impl SharedPool {
             }
             // 4. Opportunistic decode ahead while readahead has room.
             if can_decode {
-                let i = st.next_seg;
-                st.next_seg += 1;
-                st.seg_in_flight += 1;
-                st.active_decoders += 1;
-                return Job::Decode(i);
+                return Job::Decode(self.claim_segment(&mut st));
             }
             // 5. Overflow writer work (e.g. compress mode once all segments are
             //    claimed or readahead is full: put all remaining cores on encode!).

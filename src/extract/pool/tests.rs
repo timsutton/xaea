@@ -6,6 +6,7 @@ fn pool() -> SharedPool {
         PoolConfig {
             nseg: 1,
             readahead: 1,
+            tail_window: 0,
             low_water: 1,
             max_writers: 2,
             overflow_writers: 2,
@@ -16,6 +17,7 @@ fn pool() -> SharedPool {
             batch_bytes: 32,
         },
         Some(Arc::new(IoGate::new(1))),
+        &[],
     )
 }
 
@@ -134,4 +136,79 @@ fn large_files_and_metadata_always_stay_in_the_normal_queue() {
     };
     assert!(deferred.try_pack(dir, 2).is_some());
     assert!(deferred.is_empty());
+}
+
+#[test]
+fn tail_segments_claim_largest_weight_first_and_break_ties_in_order() {
+    let weights = [100, 500, 10, 400, 0, 400];
+    let pool = SharedPool::new(
+        PoolConfig {
+            nseg: weights.len(),
+            readahead: 4,
+            tail_window: 4,
+            low_water: 2,
+            max_writers: 0,
+            overflow_writers: 0,
+            defer_budget: 0,
+            max_queued_items: 4,
+            max_queued_bytes: 256,
+            batch_max: 2,
+            batch_bytes: 32,
+        },
+        None,
+        &weights,
+    );
+    let mut claimed = Vec::new();
+    for _ in 0..weights.len() {
+        let Job::Decode(i) = pool.take_job(vec![]) else {
+            panic!("expected Decode job");
+        };
+        claimed.push(i);
+        pool.finish_decode();
+        if i < 2 {
+            pool.segment_consumed();
+        }
+    }
+    assert_eq!(claimed, vec![0, 1, 3, 5, 2, 4]);
+    pool.close_work();
+    assert!(matches!(pool.take_job(vec![]), Job::Done));
+}
+
+#[test]
+fn tail_window_clamps_to_readahead_and_never_deadlocks() {
+    let weights = [1, 2, 3, 10, 30, 20];
+    let pool = SharedPool::new(
+        PoolConfig {
+            nseg: weights.len(),
+            readahead: 3,
+            tail_window: 6,
+            low_water: 1,
+            max_writers: 0,
+            overflow_writers: 0,
+            defer_budget: 0,
+            max_queued_items: 4,
+            max_queued_bytes: 256,
+            batch_max: 2,
+            batch_bytes: 32,
+        },
+        None,
+        &weights,
+    );
+    let mut claimed = Vec::new();
+    let mut pending = std::collections::HashSet::new();
+    let mut expect = 0usize;
+    while claimed.len() < weights.len() {
+        let Job::Decode(i) = pool.take_job(vec![]) else {
+            panic!("expected Decode job");
+        };
+        claimed.push(i);
+        pool.finish_decode();
+        pending.insert(i);
+        while pending.remove(&expect) {
+            pool.segment_consumed();
+            expect += 1;
+        }
+    }
+    assert_eq!(expect, weights.len());
+    assert_eq!(claimed, vec![0, 1, 2, 4, 5, 3]);
 }

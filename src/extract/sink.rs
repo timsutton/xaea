@@ -3,6 +3,7 @@
 use super::links::Link;
 use super::paths::{link_target, sanitize_boxed};
 use super::pool::{BatchTask, SharedPool, StreamTask};
+use super::root::RootDir;
 use super::status::Progress;
 use super::{Opts, Stats};
 use crate::aa::{Piece, Record, Sink};
@@ -38,6 +39,7 @@ struct Cur {
 pub(super) struct DispatchSink {
     dry: bool,
     root: PathBuf,
+    root_dir: Option<Arc<RootDir>>,
     dir_default: u32,
     seen_top: HashSet<OsString>,
     last_top: Option<OsString>,
@@ -53,6 +55,7 @@ pub(super) struct DispatchSink {
 impl DispatchSink {
     pub(super) fn new(
         opts: &Opts,
+        root_dir: Option<Arc<RootDir>>,
         compress_algo: Option<CompressAlgo>,
         dir_default: u32,
         pool: Arc<SharedPool>,
@@ -61,6 +64,7 @@ impl DispatchSink {
         DispatchSink {
             dry: opts.dry,
             root: opts.out.clone(),
+            root_dir,
             dir_default,
             seen_top: HashSet::new(),
             last_top: None,
@@ -140,13 +144,23 @@ impl DispatchSink {
         self.seen_top.insert(owned.clone());
         self.last_top = Some(owned);
         let dest = self.root.join(top_os);
-        match std::fs::symlink_metadata(&dest) {
-            Ok(_) => bail!(
-                "{} already exists; remove it or choose another output directory",
-                dest.display()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("stat {}", dest.display())),
+        if let Some(root_dir) = &self.root_dir {
+            if root_dir.exists_lstat(top_os)? {
+                bail!(
+                    "{} already exists; remove it or choose another output directory",
+                    dest.display()
+                );
+            }
+            Ok(())
+        } else {
+            match std::fs::symlink_metadata(&dest) {
+                Ok(_) => bail!(
+                    "{} already exists; remove it or choose another output directory",
+                    dest.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| format!("stat {}", dest.display())),
+            }
         }
     }
 }

@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+### Changed
+
+* `xaea extract` now sizes default APFS writer concurrency from Apple Silicon's P-core L2 cluster width (`hw.perflevel0.cpusperl2`), schedules trailing archive segments largest-compressed-first to trim decode tail latency, and spreads parallel symlink creation across distant directory subtrees.
+
+### Security
+
+* Extraction now anchors filesystem operations to an open output root descriptor with kernel-enforced containment (`O_RESOLVE_BENEATH | O_NOFOLLOW_ANY` on macOS, `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux) and a bounded per-worker directory descriptor cache, preventing symlink swaps or directory renames from escaping the output root.
+
 ## 0.3.1 - 2026-12-12
 
 ### Added

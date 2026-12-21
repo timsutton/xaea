@@ -54,6 +54,13 @@ impl SegInfo {
             },
         }
     }
+
+    /// Relative decode cost used to schedule tail segments largest-first.
+    /// Uncompressed (`comp == orig`) segments are plain copies and sort last.
+    #[inline]
+    pub(super) fn decode_weight(&self) -> u32 {
+        if self.comp == self.orig { 0 } else { self.comp }
+    }
 }
 
 fn verify_mac(data: &[u8], sg: &SegInfo, ckeys: Option<&[Key]>, index: usize) -> Result<()> {

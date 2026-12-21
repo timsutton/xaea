@@ -1,9 +1,8 @@
 //! The final symlink pass and its tar-attack guard.
 
-use anyhow::{Context, Result, bail};
+use super::root::{DirCache, RootDir};
+use anyhow::{Result, bail, ensure};
 use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -58,7 +57,7 @@ fn lowered_path(path: &Path) -> String {
 /// at least [`LINK_PAR_MIN`] entries; any other list runs the sequential pass
 /// below, unchanged.
 pub(super) fn link_pass(
-    root: &Path,
+    root: &RootDir,
     links: &[Link],
     workers: usize,
     independent: bool,
@@ -105,40 +104,33 @@ pub(super) fn links_are_independent(links: &[Link]) -> bool {
     true
 }
 
-/// Create one link record. `symlink(2)` first: in the common case the parent
-/// exists and the name is free, so this is the only syscall, and each extra
-/// syscall here (it used to be mkdir + stat + unlink + symlink) is pure wall
-/// time. Shared by both passes so their occupant and missing-parent
+/// Create one link record anchored to `root`, using reusable NUL-terminated
+/// buffers. Shared by both passes so their occupant and missing-parent
 /// behaviour cannot drift apart.
-fn create_link(root: &Path, path: &Path, target: &str) -> Result<()> {
-    let full = root.join(path);
-    let mut r = symlink(target, &full);
-    if matches!(&r, Err(e) if e.kind() == ErrorKind::NotFound) {
-        if let Some(p) = full.parent() {
-            std::fs::create_dir_all(p).with_context(|| format!("mkdir -p {}", p.display()))?;
-        }
-        r = symlink(target, &full);
-    }
-    if matches!(&r, Err(e) if e.kind() == ErrorKind::AlreadyExists) {
-        match std::fs::remove_file(&full) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            // EISDIR etc.: a real directory (or file) we cannot replace
-            // lives here — in a well-formed archive this cannot happen;
-            // bail loudly rather than silently keep the occupant (a
-            // planted `x/` dir against a link record is itself
-            // suspicious).
-            Err(e) => Err(e).with_context(|| format!("replace {} with symlink", full.display()))?,
-        }
-        r = symlink(target, &full);
-    }
-    r.with_context(|| format!("symlink {} -> {}", full.display(), target))
+fn create_link(
+    root: &RootDir,
+    cache: &mut DirCache,
+    path: &Path,
+    target: &str,
+    c_rel: &mut Vec<u8>,
+    c_target: &mut Vec<u8>,
+) -> Result<()> {
+    RootDir::fill_c_rel(c_rel, path)?;
+    let tb = target.as_bytes();
+    ensure!(!tb.contains(&0), "link target contains NUL byte");
+    c_target.clear();
+    c_target.extend_from_slice(tb);
+    c_target.push(0);
+    root.create_symlink(cache, c_rel, c_target, path, target)
 }
 
 /// The original pass: guard each link against the links created before it,
 /// then create it, in stream order, on this thread.
-fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
+fn link_pass_seq(root: &RootDir, links: &[Link]) -> Result<()> {
     let mut created: HashSet<String> = HashSet::new();
+    let mut cache = DirCache::new();
+    let mut c_rel = Vec::with_capacity(256);
+    let mut c_target = Vec::with_capacity(128);
     for (path, target) in links {
         let whole = lowered_path(path);
         for (i, b) in whole.bytes().enumerate() {
@@ -150,27 +142,53 @@ fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
                 );
             }
         }
-        create_link(root, path, target)?;
+        create_link(root, &mut cache, path, target, &mut c_rel, &mut c_target)?;
         created.insert(whole);
     }
     Ok(())
 }
 
+/// Contiguous link chunk claimed per atomic pull in `link_pass_par`.
+/// Small enough for dynamic load balancing across deep subtrees, large enough
+/// that each worker stays inside one parent directory (maximizing `DirCache`
+/// hits) while spread chunks keep workers out of each other's directory vnode
+/// locks.
+const LINK_CHUNK: usize = 32;
+
+/// Map dynamic chunk claim `k` onto a spread chunk index across `workers`
+/// stripes of width `stride = chunks.div_ceil(workers)`.
+///
+/// Sequential claims put all workers into neighboring archive records, which
+/// cluster in the same framework/SDK directories and collide on APFS directory
+/// vnode locks. Mapping `k -> (k % workers) * stride + k / workers` starts
+/// workers `stride` chunks apart while preserving dynamic load balancing when
+/// a worker hits a slow fallback.
+#[inline]
+fn spread_index(claim: usize, workers: usize, stride: usize) -> usize {
+    (claim % workers) * stride + claim / workers
+}
+
 /// Concurrent variant, valid only for an independent link list (checked by
 /// the caller, before anything was created, so there is no check-then-create
-/// window between workers). Workers pull record indices off one shared
-/// counter — a flat split would strand the tail on whichever thread drew the
-/// deep subtrees.
+/// window between workers). Workers pull chunk claim numbers off one shared
+/// counter and map them through [`spread_index`] so neighboring subtrees are
+/// not worked on simultaneously while each worker keeps local `DirCache`
+/// affinity across its chunk and avoids tail stranding.
 ///
 /// On the error path this can create a handful of links that the sequential
 /// pass would not have reached (the ones already in flight when the first
 /// failure lands); the extraction aborts either way, and every link created
 /// here is inside the tree and traverses no other link.
-fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
-    let workers = workers.min(LINK_PAR_MAX).min(links.len()).max(1);
+fn link_pass_par(root: &RootDir, links: &[Link], workers: usize) -> Result<()> {
+    let count = links.len();
+    let workers = workers.min(LINK_PAR_MAX).min(count).max(1);
     if workers == 1 {
         return link_pass_seq(root, links);
     }
+    let chunk_size = LINK_CHUNK.min(count.div_ceil(workers)).max(1);
+    let chunks = count.div_ceil(chunk_size);
+    let stride = chunks.div_ceil(workers);
+    let total_claims = workers * stride;
     let next = AtomicUsize::new(0);
     // The first failure wins; the others stop at their next pull.
     let first_err: OnceLock<anyhow::Error> = OnceLock::new();
@@ -179,12 +197,30 @@ fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                let mut cache = DirCache::new();
+                let mut c_rel = Vec::with_capacity(256);
+                let mut c_target = Vec::with_capacity(128);
                 while first_err.get().is_none() {
-                    let Some((path, target)) = links.get(next.fetch_add(1, Relaxed)) else {
+                    let claim = next.fetch_add(1, Relaxed);
+                    if claim >= total_claims {
                         break;
-                    };
-                    if let Err(e) = create_link(root, path, target) {
-                        let _ = first_err.set(e);
+                    }
+                    let chunk = spread_index(claim, workers, stride);
+                    if chunk >= chunks {
+                        continue;
+                    }
+                    let start = chunk * chunk_size;
+                    let end = (start + chunk_size).min(count);
+                    for (path, target) in &links[start..end] {
+                        if first_err.get().is_some() {
+                            break;
+                        }
+                        if let Err(e) =
+                            create_link(root, &mut cache, path, target, &mut c_rel, &mut c_target)
+                        {
+                            let _ = first_err.set(e);
+                            break;
+                        }
                     }
                 }
             });
@@ -208,13 +244,14 @@ mod tests {
         std::fs::create_dir(root.join("d/isdir")).unwrap();
         let l = |p: &str, t: &str| (PathBuf::from(p).into_boxed_path(), Box::<str>::from(t));
 
+        let root_dir = RootDir::open(&root).unwrap();
         // Fast path, missing parent, and a file occupying the name.
         let ok_links = [
             l("d/plain", "t1"),
             l("new/deeper/link", "t2"),
             l("d/occupied", "t3"),
         ];
-        link_pass(&root, &ok_links, 6, links_are_independent(&ok_links)).unwrap();
+        link_pass(&root_dir, &ok_links, 6, links_are_independent(&ok_links)).unwrap();
         for (p, t) in [
             ("d/plain", "t1"),
             ("new/deeper/link", "t2"),
@@ -225,12 +262,12 @@ mod tests {
 
         // A real directory in the way is refused, not replaced.
         let isdir = [l("d/isdir", "t4")];
-        assert!(link_pass(&root, &isdir, 6, links_are_independent(&isdir)).is_err());
+        assert!(link_pass(&root_dir, &isdir, 6, links_are_independent(&isdir)).is_err());
         assert!(root.join("d/isdir").is_dir());
 
         // Traversing a symlink created earlier in the same pass is refused.
         let trav = [l("x", "."), l("x/y", "t5")];
-        assert!(link_pass(&root, &trav, 6, links_are_independent(&trav)).is_err());
+        assert!(link_pass(&root_dir, &trav, 6, links_are_independent(&trav)).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -329,8 +366,10 @@ mod tests {
         let b = fresh_root("par");
         seed_data_phase(&a);
         seed_data_phase(&b);
-        link_pass_seq(&a, &recs).unwrap();
-        link_pass(&b, &recs, 8, links_are_independent(&recs)).unwrap();
+        let ra = RootDir::open(&a).unwrap();
+        let rb = RootDir::open(&b).unwrap();
+        link_pass_seq(&ra, &recs).unwrap();
+        link_pass(&rb, &recs, 8, links_are_independent(&recs)).unwrap();
         let (sa, sb) = (snapshot(&a), snapshot(&b));
         assert_eq!(sa.len(), sb.len());
         let diff: Vec<_> = sa.iter().zip(&sb).filter(|(x, y)| x != y).collect();
@@ -351,7 +390,8 @@ mod tests {
         assert!(!links_are_independent(&recs));
         let root = fresh_root("nested");
         seed_data_phase(&root);
-        let err = link_pass(&root, &recs, 8, links_are_independent(&recs))
+        let rd = RootDir::open(&root).unwrap();
+        let err = link_pass(&rd, &recs, 8, links_are_independent(&recs))
             .unwrap_err()
             .to_string();
         assert!(
@@ -395,11 +435,12 @@ mod tests {
             ("payload/up", "Payload/up/under"),
         ] {
             let root = fresh_root("caseguard");
+            let rd = RootDir::open(&root).unwrap();
             let recs: Vec<Link> = [parent, child]
                 .iter()
                 .map(|p| (PathBuf::from(p).into_boxed_path(), Box::<str>::from("..")))
                 .collect();
-            let err = link_pass_seq(&root, &recs).unwrap_err().to_string();
+            let err = link_pass_seq(&rd, &recs).unwrap_err().to_string();
             assert!(
                 err.contains("traverses archive-created symlink"),
                 "{parent} + {child}: {err}"
@@ -409,6 +450,34 @@ mod tests {
                 "{child} must not exist"
             );
             std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn spread_chunk_claims_visit_every_item_once() {
+        for (count, workers) in [
+            (1usize, 1usize),
+            (7, 3),
+            (10, 3),
+            (256, 6),
+            (257, 6),
+            (11_257, 6),
+        ] {
+            let chunk_size = LINK_CHUNK.min(count.div_ceil(workers)).max(1);
+            let chunks = count.div_ceil(chunk_size);
+            let stride = chunks.div_ceil(workers);
+            let mut seen = Vec::with_capacity(count);
+            for c in 0..workers * stride {
+                let chunk = spread_index(c, workers, stride);
+                if chunk >= chunks {
+                    continue;
+                }
+                let start = chunk * chunk_size;
+                let end = (start + chunk_size).min(count);
+                seen.extend(start..end);
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, (0..count).collect::<Vec<_>>());
         }
     }
 
@@ -423,11 +492,12 @@ mod tests {
         for workers in [1usize, 2, 4, 6, 8, 12, 16] {
             let root = fresh_root("scale");
             seed_data_phase(&root);
+            let rd = RootDir::open(&root).unwrap();
             let t = Instant::now();
             if workers == 1 {
-                link_pass_seq(&root, &recs).unwrap();
+                link_pass_seq(&rd, &recs).unwrap();
             } else {
-                link_pass(&root, &recs, workers, links_are_independent(&recs)).unwrap();
+                link_pass(&rd, &recs, workers, links_are_independent(&recs)).unwrap();
             }
             let dt = t.elapsed().as_secs_f64();
             println!(

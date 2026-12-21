@@ -2,15 +2,16 @@
 //! phase, and the final link and directory-mode passes.
 
 use super::pool::{BatchTask, IoGate, SharedPool, StreamTask};
+use super::root::{DirCache, RootDir};
 use crate::aa::Piece;
 use crate::decmpfs::{self, ArenaPrepared};
 use crate::prof::{self, C, K};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -64,14 +65,12 @@ fn preallocate(f: &File, size: u64) -> std::io::Result<()> {
 
 /// Per-worker filesystem writer state (reused across batches on one worker thread).
 pub(super) struct Writer {
-    root: PathBuf,
-    root_bytes: Vec<u8>,
+    root: Arc<RootDir>,
+    dir_cache: DirCache,
     /// Process umask (used to check whether `open(mode)` produces `mode` verbatim).
     umask: u32,
-    /// Reusable full-path buffer (`root/rel`) for error contexts / `create_dir_all`.
-    path_buf: PathBuf,
-    /// Reusable NUL-terminated full-path C string (`root/rel\0`).
-    c_path: Vec<u8>,
+    /// Reusable NUL-terminated relative path C string (`rel\0`).
+    c_rel: Vec<u8>,
     /// Reusable batch-level arena holding all pre-encoded compressed payloads
     /// for the current batch (prepared completely outside `IoGate`).
     batch_arena: Vec<u8>,
@@ -85,18 +84,12 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(root: PathBuf, umask: u32, enc: Option<decmpfs::Encoder>) -> Self {
-        let mut root_bytes = root.as_os_str().as_bytes().to_vec();
-        while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
-            root_bytes.pop();
-        }
-        let path_buf = PathBuf::with_capacity(root_bytes.len() + 256);
+    pub(super) fn new(root: Arc<RootDir>, umask: u32, enc: Option<decmpfs::Encoder>) -> Self {
         Writer {
             root,
-            root_bytes,
+            dir_cache: DirCache::new(),
             umask,
-            path_buf,
-            c_path: Vec::with_capacity(512),
+            c_rel: Vec::with_capacity(256),
             batch_arena: Vec::with_capacity(256 << 10),
             prepared: Vec::with_capacity(48),
             enc,
@@ -106,26 +99,8 @@ impl Writer {
         }
     }
 
-    fn join_path(&mut self, rel: &Path) {
-        self.path_buf.clear();
-        self.path_buf.push(&self.root);
-        self.path_buf.push(rel);
-    }
-
-    /// Fill `self.c_path` with `root/rel\0` (no heap allocation).
-    fn fill_c_path(&mut self, rel: &Path) -> Result<()> {
-        let rb = rel.as_os_str().as_bytes();
-        ensure!(!rb.contains(&0), "path contains NUL byte: {rel:?}");
-        self.c_path.clear();
-        self.c_path.extend_from_slice(&self.root_bytes);
-        if !rb.is_empty() {
-            if !self.c_path.ends_with(b"/") {
-                self.c_path.push(b'/');
-            }
-            self.c_path.extend_from_slice(rb);
-        }
-        self.c_path.push(0);
-        Ok(())
+    pub(super) fn clear_dir_cache(&mut self) {
+        self.dir_cache.clear();
     }
 
     /// Execute a popped batch of tasks.
@@ -354,21 +329,9 @@ impl Writer {
     }
 
     fn do_mkdir(&mut self, rel: &Path) -> Result<()> {
-        self.fill_c_path(rel)?;
+        RootDir::fill_c_rel(&mut self.c_rel, rel)?;
         prof::time(C::WMkdir, || {
-            // Fast path: raw libc::mkdir avoids std's CString heap alloc.
-            // SAFETY: `self.c_path` is NUL-terminated.
-            let r = unsafe { libc::mkdir(self.c_path.as_ptr().cast(), 0o777) };
-            if r == 0 {
-                return Ok(());
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                return Ok(());
-            }
-            self.join_path(rel);
-            std::fs::create_dir_all(&self.path_buf)
-                .with_context(|| format!("mkdir {}", self.path_buf.display()))
+            self.root.mkdir(&mut self.dir_cache, &mut self.c_rel, rel)
         })
     }
 
@@ -389,54 +352,57 @@ impl Writer {
     }
 
     /// Create `rel` with `open_mode` using `O_CREAT | O_EXCL` first (returning
-    /// `fresh = true` on new inode, `false` on `O_TRUNC` fallback), using the
-    /// reusable NUL-terminated `self.c_path` buffer (zero heap allocations).
+    /// `fresh = true` on new inode, `false` on `O_TRUNC` fallback), anchored
+    /// to `self.root` with kernel-enforced containment.
     fn open_file_rel(&mut self, rel: &Path, open_mode: u32) -> Result<(File, bool)> {
         prof::count(K::Opens, 1);
-        self.fill_c_path(rel)?;
-        let open_c = |c_path: &[u8], flags: libc::c_int| -> Option<File> {
-            let fd = prof::time(C::WOpen, || {
-                // SAFETY: `c_path` is NUL-terminated and valid for the duration of open(2).
-                unsafe { libc::open(c_path.as_ptr().cast(), flags, open_mode) }
-            });
-            // SAFETY: `fd >= 0` is a freshly opened, owned file descriptor.
-            (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
-        };
-        let excl_flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
-        let trunc_flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC;
-        if let Some(f) = open_c(&self.c_path, excl_flags) {
-            return Ok((f, true));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() == std::io::ErrorKind::NotFound {
-            self.join_path(rel);
-            if let Some(p) = self.path_buf.parent() {
-                prof::time(C::WMkp, || std::fs::create_dir_all(p))
-                    .with_context(|| format!("mkdir -p {}", p.display()))?;
-            }
-            if let Some(f) = open_c(&self.c_path, excl_flags) {
-                return Ok((f, true));
-            }
-            let e2 = std::io::Error::last_os_error();
-            if e2.kind() == std::io::ErrorKind::AlreadyExists {
-                if let Some(f) = open_c(&self.c_path, trunc_flags) {
-                    return Ok((f, false));
+        RootDir::fill_c_rel(&mut self.c_rel, rel)?;
+        let res = prof::time(C::WOpen, || {
+            self.root
+                .open_file(&mut self.dir_cache, &self.c_rel, true, open_mode)
+        });
+        match res {
+            Ok(f) => Ok((f, true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(p) = rel.parent()
+                    && !p.as_os_str().is_empty()
+                {
+                    prof::time(C::WMkp, || self.root.mkdir_all(&mut self.dir_cache, p))
+                        .with_context(|| {
+                            format!("mkdir -p {}", self.root.display_path(p).display())
+                        })?;
                 }
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("create {}", self.path_buf.display()));
+                let res2 = prof::time(C::WOpen, || {
+                    self.root
+                        .open_file(&mut self.dir_cache, &self.c_rel, true, open_mode)
+                });
+                match res2 {
+                    Ok(f) => Ok((f, true)),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
+                        prof::time(C::WOpen, || {
+                            self.root
+                                .open_file(&mut self.dir_cache, &self.c_rel, false, open_mode)
+                        })
+                        .map(|f| (f, false))
+                        .with_context(|| {
+                            format!("create {}", self.root.display_path(rel).display())
+                        })
+                    }
+                    Err(e2) => Err(e2).with_context(|| {
+                        format!("create {}", self.root.display_path(rel).display())
+                    }),
+                }
             }
-            return Err(e2).with_context(|| format!("create {}", self.path_buf.display()));
-        }
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            if let Some(f) = open_c(&self.c_path, trunc_flags) {
-                return Ok((f, false));
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => prof::time(C::WOpen, || {
+                self.root
+                    .open_file(&mut self.dir_cache, &self.c_rel, false, open_mode)
+            })
+            .map(|f| (f, false))
+            .with_context(|| format!("create {}", self.root.display_path(rel).display())),
+            Err(e) => {
+                Err(e).with_context(|| format!("create {}", self.root.display_path(rel).display()))
             }
-            self.join_path(rel);
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("create {}", self.path_buf.display()));
         }
-        self.join_path(rel);
-        Err(e).with_context(|| format!("create {}", self.path_buf.display()))
     }
 
     /// Decide `(open_mode, deferred_chmod)` for `mode` given `compressing`.
@@ -527,6 +493,7 @@ mod tests {
             PoolConfig {
                 nseg: 1,
                 readahead: 4,
+                tail_window: 0,
                 low_water: 2,
                 max_writers: 2,
                 overflow_writers: 2,
@@ -537,6 +504,7 @@ mod tests {
                 batch_bytes: 64 << 10,
             },
             None,
+            &[],
         ))
     }
 
@@ -576,10 +544,12 @@ mod tests {
                 if algo.is_some_and(|a| decmpfs::probe(root, a).is_err()) {
                     continue;
                 }
+                let root_dir = Arc::new(RootDir::open(root).unwrap());
                 let pool = test_pool();
                 let index = Arc::new(Index::new(root).unwrap());
                 let writer = || {
-                    let mut w = Writer::new(root.into(), 0o777, algo.map(decmpfs::Encoder::new));
+                    let mut w =
+                        Writer::new(root_dir.clone(), 0o777, algo.map(decmpfs::Encoder::new));
                     w.dedup = Some(Worker::new(index.clone()));
                     w
                 };
@@ -630,10 +600,11 @@ mod tests {
         fn stale_source_falls_back_to_archive_bytes() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            let root_dir = Arc::new(RootDir::open(root).unwrap());
             let pool = test_pool();
             let index = Arc::new(Index::new(root).unwrap());
             let algo = CompressAlgo::Lzbitmap;
-            let mut w = Writer::new(root.into(), 0o777, Some(decmpfs::Encoder::new(algo)));
+            let mut w = Writer::new(root_dir, 0o777, Some(decmpfs::Encoder::new(algo)));
             w.dedup = Some(Worker::new(index.clone()));
             let mut write = |name| {
                 w.run_batch(&[task(name, 0o644, b"original")], None, &pool)
@@ -659,9 +630,9 @@ mod tests {
     }
 
     #[test]
-    fn fill_c_path_rejects_interior_nul() {
-        let mut w = Writer::new(PathBuf::from("/tmp/xaea-test"), 0o022, None);
-        let err = w.fill_c_path(Path::new("a/b\0c")).unwrap_err();
+    fn fill_c_rel_rejects_interior_nul() {
+        let mut buf = Vec::new();
+        let err = RootDir::fill_c_rel(&mut buf, Path::new("a/b\0c")).unwrap_err();
         assert!(err.to_string().contains("NUL"), "unexpected error: {err}");
     }
 
@@ -695,6 +666,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xaea-stream-abort-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let root_dir = Arc::new(RootDir::open(&dir).unwrap());
 
         for compress in [None, Some(decmpfs::CompressAlgo::Lzbitmap)] {
             let pool = test_pool();
@@ -707,7 +679,7 @@ mod tests {
                 prealloc: 0,
                 rx,
             };
-            let d = dir.clone();
+            let d = root_dir.clone();
             let p = pool.clone();
             let handle = std::thread::spawn(move || {
                 let mut w = Writer::new(d, 0o022, compress.map(decmpfs::Encoder::new));
