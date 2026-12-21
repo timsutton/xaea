@@ -7,7 +7,9 @@ name: Perf
 # printed in each job summary; compare runs only when it matches, and
 # dispatch several runs to establish a baseline spread. The daily scheduled
 # run (main only) always includes the full on-disk extraction, so the history
-# of Perf runs on main doubles as that baseline spread.
+# of Perf runs on main doubles as that baseline spread. Because macos-latest
+# hands out mixed hardware (3-core Apple M1 and 5-core Apple M2 Pro VMs), the
+# regression gate below is budgeted per CPU class rather than as one number.
 
 on:
   schedule:
@@ -21,7 +23,7 @@ on:
         description: Timed runs per benchmark (hyperfine --runs)
         default: "5"
       max_seconds:
-        description: Fail if mean `extract --dry-run` exceeds this (default repo variable PERF_MAX_SECONDS, else 120)
+        description: Override the time budget for mean `extract --dry-run` (seconds). Empty = per-CPU budget table in the Enforce step.
         default: ""
       full_extract:
         description: Also benchmark a full on-disk extraction (needs ~11 GB free)
@@ -52,13 +54,10 @@ jobs:
       AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
       AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
       RUNS: ${{ inputs.runs || (github.event_name == 'schedule' && '5') || '3' }}
-      # Regression gate. Shared runners are noisy: keep this well above the
-      # observed baseline and tighten it as the baseline firms up.
-      MAX_SECONDS: ${{ inputs.max_seconds || vars.PERF_MAX_SECONDS || '120' }}
-      # Same idea for the compressed full extraction (only checked when that
-      # benchmark ran). Observed ~77 s on the RC fixture; start loose and
-      # tighten once the daily runs show the real spread.
-      MAX_FULL_SECONDS: ${{ vars.PERF_MAX_FULL_SECONDS || '100' }}
+      # Manual workflow_dispatch override for extract --dry-run only. Effective
+      # budgets come from the single per-CPU BUDGET_S table in the Enforce step
+      # (no repo variable or fallback chain that can silently drift).
+      MAX_SECONDS_OVERRIDE: ${{ inputs.max_seconds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -167,20 +166,72 @@ jobs:
       - name: Enforce time limit
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, math, os, re, subprocess, sys
+
+          # Single source of truth for regression budgets (seconds), keyed on
+          # runner CPU because macos-latest assigns both 3-core Apple M1 and
+          # 5-core Apple M2 Pro VMs (~2.2–2.4x apart on identical code).
+          # Derived from Dec 9–20 RC-fixture CI history; see
+          # doc/PERFORMANCE-NOTES.md, "The CI time limit".
+          BUDGET_S = {
+              "Apple M1": {"dry_run": 45, "full": 100},
+              "Apple M2 Pro": {"dry_run": 24, "full": 50},
+          }
+
+          raw = subprocess.run(
+              ["sysctl", "-n", "machdep.cpu.brand_string"],
+              capture_output=True, text=True,
+          ).stdout.strip()
+          # Hosted runners report e.g. "Apple M1 (Virtual)"; strip the
+          # parenthetical so the table matches hosted and bare-metal alike.
+          cpu = re.sub(r"\s*\(.*\)\s*$", "", raw)
+          cpu_label = cpu or raw or "unknown CPU"
+
+          if cpu in BUDGET_S:
+              dry_limit = float(BUDGET_S[cpu]["dry_run"])
+              full_limit = float(BUDGET_S[cpu]["full"])
+              dry_why = full_why = f"budget for {cpu}"
+          else:
+              dry_limit = float(max(b["dry_run"] for b in BUDGET_S.values()))
+              full_limit = float(max(b["full"] for b in BUDGET_S.values()))
+              dry_why = full_why = f"unrecognised runner CPU {raw!r}, loosest known budget applied"
+              print(
+                  f"::warning title=Unknown runner CPU::{dry_why} — add {cpu!r} to "
+                  "BUDGET_S in .github/workflows/perf.yml so this class is actually gated"
+              )
+
+          override = os.environ.get("MAX_SECONDS_OVERRIDE", "").strip()
+          if override:
+              try:
+                  val = float(override)
+                  if not math.isfinite(val) or val <= 0:
+                      raise ValueError
+              except ValueError:
+                  print(f"::error title=Bad input::max_seconds {override!r} must be a positive number")
+                  sys.exit(1)
+              dry_limit, dry_why = val, "workflow_dispatch override"
+
           failed = False
 
-          def check(path, bench, limit):
+          def check(path, bench, limit, why):
               global failed
               rs = {r["name"]: r for r in json.load(open(path))["results"]}
               mean = rs[bench]["summary"]["time_wall_clock"]["mean"]
-              print(f"{bench} mean {mean:.2f}s (limit {limit:g}s)")
+              print(f"{bench} mean {mean:.2f}s on {cpu_label} (limit {limit:g}s — {why})")
               if mean > limit:
-                  print(f"::error title=Perf regression::{bench} took {mean:.1f}s on average, over the {limit:g}s limit")
+                  print(
+                      f"::error title=Perf regression::{bench} took {mean:.1f}s on average "
+                      f"on {cpu_label}, over the {limit:g}s budget"
+                  )
                   failed = True
 
-          check("perf/readonly.json", "extract --dry-run", float(os.environ["MAX_SECONDS"]))
+          check("perf/readonly.json", "extract --dry-run", dry_limit, dry_why)
           if os.path.exists("perf/full.json"):
-              check("perf/full.json", "extract (on disk, compressed: the macOS default)", float(os.environ["MAX_FULL_SECONDS"]))
+              check(
+                  "perf/full.json",
+                  "extract (on disk, compressed: the macOS default)",
+                  full_limit,
+                  full_why,
+              )
           sys.exit(1 if failed else 0)
           PY
