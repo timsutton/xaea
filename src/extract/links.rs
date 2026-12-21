@@ -1,9 +1,9 @@
 //! The final symlink pass and its tar-attack guard.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::os::unix::fs::symlink;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -105,40 +105,123 @@ pub(super) fn links_are_independent(links: &[Link]) -> bool {
     true
 }
 
-/// Create one link record. `symlink(2)` first: in the common case the parent
-/// exists and the name is free, so this is the only syscall, and each extra
-/// syscall here (it used to be mkdir + stat + unlink + symlink) is pure wall
-/// time. Shared by both passes so their occupant and missing-parent
-/// behaviour cannot drift apart.
-fn create_link(root: &Path, path: &Path, target: &str) -> Result<()> {
-    let full = root.join(path);
-    let mut r = symlink(target, &full);
-    if matches!(&r, Err(e) if e.kind() == ErrorKind::NotFound) {
-        if let Some(p) = full.parent() {
-            std::fs::create_dir_all(p).with_context(|| format!("mkdir -p {}", p.display()))?;
+/// Reusable NUL-terminated path/target scratch for `symlink(2)` so the final
+/// link pass does zero heap allocations on the fast path.
+struct LinkBuf {
+    root_bytes: Vec<u8>,
+    c_path: Vec<u8>,
+    c_target: Vec<u8>,
+}
+
+impl LinkBuf {
+    fn new(root: &Path) -> Self {
+        let mut root_bytes = root.as_os_str().as_bytes().to_vec();
+        while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+            root_bytes.pop();
         }
-        r = symlink(target, &full);
-    }
-    if matches!(&r, Err(e) if e.kind() == ErrorKind::AlreadyExists) {
-        match std::fs::remove_file(&full) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            // EISDIR etc.: a real directory (or file) we cannot replace
-            // lives here — in a well-formed archive this cannot happen;
-            // bail loudly rather than silently keep the occupant (a
-            // planted `x/` dir against a link record is itself
-            // suspicious).
-            Err(e) => Err(e).with_context(|| format!("replace {} with symlink", full.display()))?,
+        Self {
+            root_bytes,
+            c_path: Vec::with_capacity(512),
+            c_target: Vec::with_capacity(256),
         }
-        r = symlink(target, &full);
     }
-    r.with_context(|| format!("symlink {} -> {}", full.display(), target))
+
+    fn fill(&mut self, rel: &Path, target: &str) -> Result<()> {
+        let rb = rel.as_os_str().as_bytes();
+        ensure!(!rb.contains(&0), "path contains NUL byte: {rel:?}");
+        let tb = target.as_bytes();
+        ensure!(
+            !tb.contains(&0),
+            "symlink target contains NUL byte: {target:?}"
+        );
+        self.c_path.clear();
+        self.c_path.extend_from_slice(&self.root_bytes);
+        if !rb.is_empty() {
+            if !self.c_path.ends_with(b"/") {
+                self.c_path.push(b'/');
+            }
+            self.c_path.extend_from_slice(rb);
+        }
+        self.c_path.push(0);
+        self.c_target.clear();
+        self.c_target.extend_from_slice(tb);
+        self.c_target.push(0);
+        Ok(())
+    }
+
+    fn symlink_raw(&self) -> std::io::Result<()> {
+        // SAFETY: both buffers are NUL-terminated and valid for the syscall.
+        let r =
+            unsafe { libc::symlink(self.c_target.as_ptr().cast(), self.c_path.as_ptr().cast()) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn unlink_raw(&self) -> std::io::Result<()> {
+        // SAFETY: `self.c_path` is NUL-terminated and valid for the syscall.
+        let r = unsafe { libc::unlink(self.c_path.as_ptr().cast()) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Create one link record. `symlink(2)` first: in the common case the parent
+    /// exists and the name is free, so this is the only syscall, and each extra
+    /// syscall here (it used to be mkdir + stat + unlink + symlink) is pure wall
+    /// time. Shared by both passes so their occupant and missing-parent
+    /// behaviour cannot drift apart.
+    fn create_link(&mut self, root: &Path, path: &Path, target: &str) -> Result<()> {
+        self.fill(path, target)?;
+        let mut r = self.symlink_raw();
+        if matches!(&r, Err(e) if e.kind() == ErrorKind::NotFound) {
+            let full = root.join(path);
+            if let Some(p) = full.parent() {
+                std::fs::create_dir_all(p).with_context(|| format!("mkdir -p {}", p.display()))?;
+            }
+            r = self.symlink_raw();
+        }
+        if matches!(&r, Err(e) if e.kind() == ErrorKind::AlreadyExists) {
+            match self.unlink_raw() {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // EISDIR/EPERM etc.: a real directory (or file) we cannot replace
+                // lives here — in a well-formed archive this cannot happen;
+                // bail loudly rather than silently keep the occupant (a
+                // planted `x/` dir against a link record is itself
+                // suspicious).
+                Err(e) => Err(e).with_context(|| {
+                    format!("replace {} with symlink", root.join(path).display())
+                })?,
+            }
+            r = self.symlink_raw();
+        }
+        r.with_context(|| format!("symlink {} -> {}", root.join(path).display(), target))
+    }
+}
+
+/// Map dynamic claim `k` onto a spread index across `workers` stripes of width
+/// `stride = count.div_ceil(workers)`.
+///
+/// Sequential `fetch_add(1)` puts all workers into neighboring archive records,
+/// which cluster in the same parent framework/SDK directories and collide on
+/// APFS directory vnode locks. Mapping `k -> (k % workers) * stride + k / workers`
+/// starts workers `stride` entries apart and keeps them spread across the tree
+/// while preserving dynamic load balancing when a worker hits a slow fallback.
+#[inline]
+fn spread_index(claim: usize, workers: usize, stride: usize) -> usize {
+    (claim % workers) * stride + claim / workers
 }
 
 /// The original pass: guard each link against the links created before it,
 /// then create it, in stream order, on this thread.
 fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
     let mut created: HashSet<String> = HashSet::new();
+    let mut buf = LinkBuf::new(root);
     for (path, target) in links {
         let whole = lowered_path(path);
         for (i, b) in whole.bytes().enumerate() {
@@ -150,7 +233,7 @@ fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
                 );
             }
         }
-        create_link(root, path, target)?;
+        buf.create_link(root, path, target)?;
         created.insert(whole);
     }
     Ok(())
@@ -158,19 +241,23 @@ fn link_pass_seq(root: &Path, links: &[Link]) -> Result<()> {
 
 /// Concurrent variant, valid only for an independent link list (checked by
 /// the caller, before anything was created, so there is no check-then-create
-/// window between workers). Workers pull record indices off one shared
-/// counter — a flat split would strand the tail on whichever thread drew the
-/// deep subtrees.
+/// window between workers). Workers pull claim numbers off one shared counter
+/// and map them through [`spread_index`] so neighboring records (usually in
+/// the same directory) are not worked on simultaneously while still avoiding
+/// tail stranding when a worker hits a slow fallback.
 ///
 /// On the error path this can create a handful of links that the sequential
 /// pass would not have reached (the ones already in flight when the first
 /// failure lands); the extraction aborts either way, and every link created
 /// here is inside the tree and traverses no other link.
 fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
-    let workers = workers.min(LINK_PAR_MAX).min(links.len()).max(1);
+    let count = links.len();
+    let workers = workers.min(LINK_PAR_MAX).min(count).max(1);
     if workers == 1 {
         return link_pass_seq(root, links);
     }
+    let stride = count.div_ceil(workers);
+    let total_claims = workers * stride;
     let next = AtomicUsize::new(0);
     // The first failure wins; the others stop at their next pull.
     let first_err: OnceLock<anyhow::Error> = OnceLock::new();
@@ -179,11 +266,17 @@ fn link_pass_par(root: &Path, links: &[Link], workers: usize) -> Result<()> {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                let mut buf = LinkBuf::new(root);
                 while first_err.get().is_none() {
-                    let Some((path, target)) = links.get(next.fetch_add(1, Relaxed)) else {
+                    let claim = next.fetch_add(1, Relaxed);
+                    if claim >= total_claims {
                         break;
+                    }
+                    let Some((path, target)) = links.get(spread_index(claim, workers, stride))
+                    else {
+                        continue;
                     };
-                    if let Err(e) = create_link(root, path, target) {
+                    if let Err(e) = buf.create_link(root, path, target) {
                         let _ = first_err.set(e);
                     }
                 }
@@ -409,6 +502,26 @@ mod tests {
                 "{child} must not exist"
             );
             std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn spread_index_visits_every_item_once() {
+        for (count, workers) in [
+            (1usize, 1usize),
+            (7, 3),
+            (10, 3),
+            (256, 6),
+            (257, 6),
+            (11_257, 6),
+        ] {
+            let stride = count.div_ceil(workers);
+            let mut seen: Vec<usize> = (0..workers * stride)
+                .map(|c| spread_index(c, workers, stride))
+                .filter(|&i| i < count)
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..count).collect::<Vec<_>>());
         }
     }
 
