@@ -143,6 +143,34 @@ pub fn physical_ram() -> Option<u64> {
     }
 }
 
+/// Performance cores sharing one L2 cache (`hw.perflevel0.cpusperl2` on
+/// Apple Silicon), if the platform reports it.
+///
+/// APFS metadata throughput scales cleanly up to one P-core L2 cluster and
+/// drops once concurrent threads span two L2 clusters.
+pub fn perf_cluster_cores() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut v: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: `v`/`len` describe a valid i32 out-buffer for sysctlbyname.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.cpusperl2".as_ptr(),
+                (&raw mut v).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && v > 0).then_some(v as usize)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 pub struct Opts {
     pub out: PathBuf,
     pub dry: bool,
