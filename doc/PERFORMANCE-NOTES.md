@@ -1516,8 +1516,59 @@ scripts/bench.py -d -r 10 fixtures/Xcode_27.3_beta_2.aea 'w4=-w 4' 'w6=-w 6'
 
 Warm the cache first (extract once to /dev/null-ish, or just discard the
 first run). The CI `perf` workflow (hyperfine, warmup run, throughput =
-payload bytes / mean wall) tracks the same numbers on every PR; a budget
-gate (fail the run above N seconds) is planned there.
+payload bytes / mean wall) tracks the same numbers on every PR and daily on
+`main`, and enforces per-CPU time budgets — see "The CI time limit" below.
+
+## The CI time limit
+
+`.github/workflows/perf.yml` gates `extract --dry-run` on every run and
+`extract` (on disk, compressed — the macOS default) whenever the full extract
+benchmark runs (daily on `main`, or via manual `workflow_dispatch`). Budgets
+live in one place: the `BUDGET_S` table in `scripts/perf_ci.py` (invoked by
+the workflow's **Enforce time limit** step). There are no repository variables
+and no built-in fallback chain, so an unset variable can never silently relax
+the gate; `inputs.max_seconds` on `workflow_dispatch` is a manual override
+only.
+
+**Why a per-CPU table instead of one number.** `macos-latest` assigns two
+distinct runner classes that are ~2.2–2.4× apart on identical code:
+`Apple M1 (Virtual)` (3 cores) and `Apple M2 Pro (Virtual)` (5 cores). From
+the `Xcode_27.3_Release_Candidate.aea` runs between 2026-12-09 and 2026-12-20
+(12 `main` runs at 5 iterations each, plus 32 PR runs at 3 iterations each):
+
+| Runner class | Benchmark | Runs | Mean | Median | σ (CV) | Range | Budget |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Apple M1 (3c) | `extract --dry-run` (`main`) | 11 | 28.44 s | 28.32 s | 1.87 s (6.6%) | 25.08–31.09 s | **45 s** |
+| Apple M1 (3c) | `extract --dry-run` (`main` + PRs) | 40 | 28.90 s | 28.84 s | 2.73 s (9.5%) | 23.74–39.72 s | **45 s** |
+| Apple M1 (3c) | `extract` (compressed, `main`) | 11 | 76.66 s | 77.67 s | 6.00 s (7.8%) | 67.79–88.19 s | **100 s** |
+| Apple M2 Pro (5c) | `extract --dry-run` (`main` + PRs) | 4 | 12.83 s | 12.49 s | 1.33 s (10.3%) | 11.68–14.64 s | **24 s** |
+| Apple M2 Pro (5c) | `extract` (compressed, `main`) | 1 | 31.96 s | 31.96 s | — | 31.96 s | **50 s** |
+
+- **Apple M1 (`45 s` dry-run / `100 s` full):** `45 s` is 1.58× the `main`
+  mean (+5.9σ across all 40 M1 runs) and clears the worst observed
+  noisy-neighbor PR spike (39.72 s, where `inspect --verify` also jumped to
+  50.25 s) with headroom, replacing the old 70 s limit (2.46× baseline).
+  `100 s` is 1.30× the `main` full-extract mean (+3.89σ, ~12 s above the
+  88.19 s peak), which is already tight enough without flaking on noisy days.
+- **Apple M2 Pro (`24 s` dry-run / `50 s` full):** Deliberately looser
+  relative to its mean (1.87× dry-run, 1.56× full) because the sample is
+  small (n=4 dry-run, n=1 full); tighten once more M2 Pro runs accumulate.
+- **CPU string normalization & unknown hardware:** GitHub's runners report
+  `Apple M1 (Virtual)` via `sysctl -n machdep.cpu.brand_string`. The check
+  strips a trailing parenthetical before lookup so the table matches hosted
+  and bare-metal strings alike. If GitHub rotates `macos-latest` to a new
+  chip, the step falls back to the loosest known budget and emits a
+  `::warning::` annotation naming the raw CPU string so the table can be
+  updated deliberately.
+
+To re-derive the budgets from CI history (using the uploaded hyperfine JSONs):
+
+```sh
+gh run list --workflow=perf.yml --branch=main --limit=30 --json databaseId,conclusion
+gh run download <run-id> -n perf-results -D <dir>
+# Group results[].summary.time_wall_clock.mean by the CPU printed in the
+# "Runner info" step (sysctl -n machdep.cpu.brand_string), stripping " (Virtual)".
+```
 
 Platform caveat: all of the above was tuned on macOS/APFS by design. On
 Linux the code builds and runs cleanly, but treat the defaults as

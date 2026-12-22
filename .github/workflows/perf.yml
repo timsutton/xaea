@@ -7,21 +7,23 @@ name: Perf
 # printed in each job summary; compare runs only when it matches, and
 # dispatch several runs to establish a baseline spread. The daily scheduled
 # run (main only) always includes the full on-disk extraction, so the history
-# of Perf runs on main doubles as that baseline spread.
+# of Perf runs on main doubles as that baseline spread. Because macos-latest
+# hands out mixed hardware (3-core Apple M1 and 5-core Apple M2 Pro VMs), the
+# regression gate below is budgeted per CPU class rather than as one number.
 
 on:
   schedule:
     - cron: "23 6 * * *" # daily, 06:23 UTC
   pull_request:
     # Only changes that can affect speed; docs/tests-only PRs skip this.
-    paths: [src/**, Cargo.toml, Cargo.lock, .github/workflows/perf.yml]
+    paths: [src/**, Cargo.toml, Cargo.lock, .github/workflows/perf.yml, scripts/perf_ci.py]
   workflow_dispatch:
     inputs:
       runs:
         description: Timed runs per benchmark (hyperfine --runs)
         default: "5"
       max_seconds:
-        description: Fail if mean `extract --dry-run` exceeds this (default repo variable PERF_MAX_SECONDS, else 120)
+        description: Override the time budget for mean `extract --dry-run` (seconds). Empty = per-CPU budget table in scripts/perf_ci.py.
         default: ""
       full_extract:
         description: Also benchmark a full on-disk extraction (needs ~11 GB free)
@@ -52,13 +54,10 @@ jobs:
       AEA_FIXTURE: ${{ github.workspace }}/fixtures/Xcode_27.3_Release_Candidate.aea
       AEA_FIXTURE_SHA256: 4a99e3f680401ea29c9983c4721c7a906289480c918ace478eb9548a676e52c7
       RUNS: ${{ inputs.runs || (github.event_name == 'schedule' && '5') || '3' }}
-      # Regression gate. Shared runners are noisy: keep this well above the
-      # observed baseline and tighten it as the baseline firms up.
-      MAX_SECONDS: ${{ inputs.max_seconds || vars.PERF_MAX_SECONDS || '120' }}
-      # Same idea for the compressed full extraction (only checked when that
-      # benchmark ran). Observed ~77 s on the RC fixture; start loose and
-      # tighten once the daily runs show the real spread.
-      MAX_FULL_SECONDS: ${{ vars.PERF_MAX_FULL_SECONDS || '100' }}
+      # Manual workflow_dispatch override for extract --dry-run only. Effective
+      # budgets come from the single per-CPU BUDGET_S table in scripts/perf_ci.py
+      # (no repo variable or fallback chain that can silently drift).
+      MAX_SECONDS_OVERRIDE: ${{ inputs.max_seconds }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -141,21 +140,7 @@ jobs:
       - name: Summarize
         run: |
           SUMMARY=$(target/release/xaea extract "$AEA_FIXTURE" "$RUNNER_TEMP/dry" --dry-run --no-verify --json)
-          python3 - "$SUMMARY" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import glob, json, os, subprocess, sys
-          info = json.loads(sys.argv[1])
-          nbytes = info["bytes"]
-          cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip() or "unknown CPU"
-          print(f"## xaea perf: {cpu}, {os.cpu_count()} cores, {nbytes / 2**30:.2f} GiB payload")
-          print(f"\nThreads: {info['decoders']} decoders, {info['writers']} writers (defaults; decoders = cores-1, min 2)\n")
-          print("| benchmark | mean | ± σ | min | MiB/s (mean) |")
-          print("|---|---:|---:|---:|---:|")
-          for path in sorted(glob.glob("perf/*.json")):
-              for r in json.load(open(path))["results"]:
-                  t = r["summary"]["time_wall_clock"]
-                  mibs = nbytes / 2**20 / t["mean"]
-                  print(f"| {r['name']} | {t['mean']:.2f} s | {t['stddev'] or 0:.2f} | {t['min']:.2f} | {mibs:,.0f} |")
-          PY
+          python3 scripts/perf_ci.py summarize --summary-json="$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -165,22 +150,4 @@ jobs:
 
       # Last, so the summary and artifact are published even when it fails.
       - name: Enforce time limit
-        run: |
-          python3 - <<'PY'
-          import json, os, sys
-          failed = False
-
-          def check(path, bench, limit):
-              global failed
-              rs = {r["name"]: r for r in json.load(open(path))["results"]}
-              mean = rs[bench]["summary"]["time_wall_clock"]["mean"]
-              print(f"{bench} mean {mean:.2f}s (limit {limit:g}s)")
-              if mean > limit:
-                  print(f"::error title=Perf regression::{bench} took {mean:.1f}s on average, over the {limit:g}s limit")
-                  failed = True
-
-          check("perf/readonly.json", "extract --dry-run", float(os.environ["MAX_SECONDS"]))
-          if os.path.exists("perf/full.json"):
-              check("perf/full.json", "extract (on disk, compressed: the macOS default)", float(os.environ["MAX_FULL_SECONDS"]))
-          sys.exit(1 if failed else 0)
-          PY
+        run: python3 scripts/perf_ci.py enforce --max-seconds="$MAX_SECONDS_OVERRIDE"
