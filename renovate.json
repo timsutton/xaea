@@ -47,10 +47,10 @@
       "automerge": true
     },
     {
-      "description": "Do not automerge lzma-turbo while patched via [patch.crates-io]",
+      "description": "Keep lzma-turbo on the pinned ARM64 fork while [patch.crates-io] is active",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["lzma-turbo"],
-      "automerge": false
+      "enabled": false
     }
   ],
   "vulnerabilityAlerts": {
