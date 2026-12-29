@@ -15,12 +15,10 @@ This project is inspired by Saagar Jha's [unxip](https://github.com/saagarjha/un
 On macOS or Linux:
 
 ```sh
-brew install --formula timsutton/formulae/xaea
+brew install timsutton/formulae/xaea
 ```
 
-This installs a prebuilt binary on Linux and on Apple Silicon Macs running macOS 26 or later. On other Macs, it builds from source.
-
-On any Mac, you can instead install the signed and notarized universal binary as a cask:
+On macOS, you can instead install the signed and notarized universal binary as a cask:
 
 ```sh
 brew install --cask timsutton/formulae/xaea
