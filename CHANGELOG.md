@@ -7,8 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
-* Parallel symlink creation during `xaea extract` now spreads worker claims across distant archive subtrees and reuses path buffers to avoid per-link heap allocations and APFS directory lock contention. Inspired by performance audits in [jshier/Experiments](https://github.com/jshier/Experiments).
-* On Apple Silicon, `xaea extract` now sizes default APFS writer concurrency from the P-core L2 cluster width (`hw.perflevel0.cpusperl2`), reserving one core on 6+-core clusters during compressed extraction to reduce APFS lock contention. Inspired by performance audits in [jshier/Experiments](https://github.com/jshier/Experiments).
+* Performance improvements inspired by audits in [jshier/Experiments](https://github.com/jshier/Experiments):
+  * Parallel symlink creation during `xaea extract` now spreads worker claims across distant archive subtrees and reuses path buffers to avoid per-link heap allocations and APFS directory lock contention.
+  * On Apple Silicon, `xaea extract` now sizes default APFS writer concurrency from the P-core L2 cluster width (`hw.perflevel0.cpusperl2`), reserving one core on 6+-core clusters during compressed extraction to reduce APFS lock contention.
 * The Homebrew formula now installs from prebuilt bottles on Apple Silicon (macOS 26 and later) and Linux, instead of compiling from source. The cask is unchanged.
 
 ## 0.3.1 - 2026-12-12
