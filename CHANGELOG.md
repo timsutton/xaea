@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Unreleased
 
+## 0.3.2 - 2026-12-29
+
 ### Changed
 
 * Performance improvements inspired by audits in [jshier/Experiments](https://github.com/jshier/Experiments):
