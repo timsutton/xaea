@@ -168,15 +168,21 @@ for proposal in "$cask_json" "$formula_json"; do
 done
 
 python3 - "$cask_json" "$formula_json" <<'PY'
-import json, sys
+import json, re, sys
 
 cask = json.load(open(sys.argv[1]))
 formula = json.load(open(sys.argv[2]))
 
 with open("Casks/xaea.rb", "w") as f:
     f.write(cask["casks"]["xaea"])
+# brew leaves the previous version's bottle block in place, which would point at
+# bottles that don't match this version. The tap's publish workflow adds the new
+# one; without it the formula builds from source.
+source = formula["formulae"]["xaea"]
+if source != open("xaea.rb").read():
+    source = re.sub(r"^  bottle do\n.*?^  end\n\n?", "", source, flags=re.MULTILINE | re.DOTALL)
 with open("xaea.rb", "w") as f:
-    f.write(formula["formulae"]["xaea"])
+    f.write(source)
 PY
 
 if git diff --quiet; then
@@ -198,6 +204,8 @@ body="Bumps the \`xaea\` formula and cask to [$tag](https://github.com/$xaea_rep
 
 - formula: sha256 of the source archive for the tag
 - cask: sha256 of \`$archive_name\`, verified against \`$sums_name\`
+
+Don't merge this directly: once the checks pass, run the tap's [Publish bottles](https://github.com/$tap_repo/actions/workflows/publish.yml) workflow with this PR's number. It uploads the bottles and pushes these changes to \`$tap_branch\`.
 
 Edits made with \`brew bump-cask-pr\` / \`brew bump-formula-pr\`; PR opened by the xaea release workflow."
 
